@@ -136,10 +136,13 @@ func TestMixedHostVMs(t *testing.T) {
 	f.prepTap(t, "vm-n")
 	f.prepTap(t, "vm-g")
 	ctx := context.Background()
-	if _, err := f.m.Create(ctx, spec("vm-n", 0)); err != nil {
+	// Small disks: two 100 GB VMs would need the machine running the test to have 200 GB free (the capacity check reads the real disk).
+	nvidiaSpec, gaudiSpec := spec("vm-n", 0), spec("vm-g", 1)
+	nvidiaSpec.DiskGB, gaudiSpec.DiskGB = 5, 5
+	if _, err := f.m.Create(ctx, nvidiaSpec); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.Create(ctx, spec("vm-g", 1)); err != nil {
+	if _, err := f.m.Create(ctx, gaudiSpec); err != nil {
 		t.Fatal(err)
 	}
 	var nvidiaRun, gaudiRun string
