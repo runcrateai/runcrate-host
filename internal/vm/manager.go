@@ -1159,8 +1159,9 @@ func (m *Manager) RunEphemeral(ctx context.Context, id, owner, image string, gpu
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// Shrunk to fit a small host, as the capacity check counts the reserve.
-	vcpus, ram := 4, 16
+	// Scale throwaway VM RAM with GPU count (8x HGX + Fabric Manager needs more
+	// than 16 GB), then shrink to fit smaller hosts as capacity counts the reserve.
+	vcpus, ram := 4, max(16, min(64, len(gpus)*4))
 	if m.HostThreads > 0 && m.HostThreads-reserveThreads < vcpus {
 		vcpus = max(1, m.HostThreads-reserveThreads)
 	}

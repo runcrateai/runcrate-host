@@ -86,6 +86,9 @@ model_is() {
 model_is "GH100 [H100 SXM5 80GB]" "" H100
 model_is "GH100 [H100 NVL]" "" H100_nvl
 model_is "NVIDIA H100 80GB HBM3" 80 H100
+model_is "GH100 [H200 NVL]" "" H200_nvl
+model_is "NVIDIA H200 NVL" 141 H200_nvl
+model_is "NVIDIA H200" 141 H200
 model_is "AD102 [GeForce RTX 4090]" "" RTX4090
 model_is "AD102 [GeForce RTX 4090 D]" "" -
 model_is "GB202 [GeForce RTX 5090]" "" RTX5090
@@ -104,6 +107,7 @@ model_is "AD102GL [RTX 6000 Ada Generation]" "" RTX6000Ada
 model_is "GB202GL [RTX PRO 6000 Blackwell Server Edition]" "" RTXPro6000
 model_is "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition" "" -
 model_is "GB100 [B200]" "" B200
+model_is "NVIDIA B300 SXM6 AC" 288 B300
 model_is "GK208B [GeForce GT 710]" "" -
 model_is "NVIDIA 2330" "" -
 
