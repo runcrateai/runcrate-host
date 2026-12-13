@@ -126,11 +126,16 @@ write_files:
       apt-get install -y cuda-cudart-\$cv libcublas-\$cv cuda-nvcc-\$cv cuda-cudart-dev-\$cv libcublas-dev-\$cv
       cudadir=/usr/local/cuda-\$(echo \$cv | tr - .)
       # Real code for every GPU generation we take (Turing to Blackwell),
-      # plus PTX for newer ones.
-      \$cudadir/bin/nvcc -O2 -o /usr/local/bin/rc-gpubench /root/gpubench.cu -lcublas \
-        -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 \
-        -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
-        -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120
+      # plus PTX for newer ones; sm_103 (Blackwell Ultra / B300) requires CUDA >= 12.9.
+      gencode=(
+        -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86
+        -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100
+        -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120
+      )
+      if \$cudadir/bin/nvcc --list-gpu-code | grep -x sm_103 >/dev/null; then
+        gencode+=(-gencode arch=compute_103,code=sm_103)
+      fi
+      \$cudadir/bin/nvcc -O2 -o /usr/local/bin/rc-gpubench /root/gpubench.cu -lcublas "\${gencode[@]}"
       apt-get purge -y cuda-nvcc-\$cv cuda-cudart-dev-\$cv libcublas-dev-\$cv
       apt-get autoremove -y
       ldd /usr/local/bin/rc-gpubench

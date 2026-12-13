@@ -1153,6 +1153,11 @@ func (m *Manager) RunEphemeral(ctx context.Context, id, owner, image string, gpu
 	m.mu.Lock()
 	m.init()
 	_, exists := m.vms[id]
+	usedCPU, usedRAM := 0, 0
+	for _, r := range m.vms {
+		usedCPU += r.VCPUs
+		usedRAM += r.RAMGB
+	}
 	m.mu.Unlock()
 	if exists {
 		return nil, "", fmt.Errorf("throwaway vm %s already exists", id)
@@ -1160,13 +1165,19 @@ func (m *Manager) RunEphemeral(ctx context.Context, id, owner, image string, gpu
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Scale throwaway VM RAM with GPU count (8x HGX + Fabric Manager needs more
-	// than 16 GB), then shrink to fit smaller hosts as capacity counts the reserve.
+	// than 16 GB), then shrink to fit remaining host capacity (counting reserve + active VMs).
 	vcpus, ram := 4, max(16, min(64, len(gpus)*4))
-	if m.HostThreads > 0 && m.HostThreads-reserveThreads < vcpus {
-		vcpus = max(1, m.HostThreads-reserveThreads)
+	if m.HostThreads > 0 {
+		availCPU := m.HostThreads - reserveThreads - usedCPU
+		if availCPU < vcpus {
+			vcpus = max(1, availCPU)
+		}
 	}
-	if m.HostRAMGB > 0 && m.HostRAMGB-ReserveRAMGB(m.HostRAMGB) < ram {
-		ram = max(4, m.HostRAMGB-ReserveRAMGB(m.HostRAMGB))
+	if m.HostRAMGB > 0 {
+		availRAM := m.HostRAMGB - ReserveRAMGB(m.HostRAMGB) - usedRAM
+		if availRAM < ram {
+			ram = max(4, availRAM)
+		}
 	}
 	if _, err := m.Create(ctx, Spec{ID: id, GPUIndexes: gpus, VCPUs: vcpus, RAMGB: ram, ImageVersion: image, CloudInit: script, Ephemeral: true, Owner: owner}); err != nil {
 		return nil, "", err

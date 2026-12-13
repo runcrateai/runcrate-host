@@ -605,4 +605,38 @@ func TestRunEphemeralScalesRAMForMultiGPU(t *testing.T) {
 	if !found16G {
 		t.Fatalf("expected small-host 8-GPU throwaway VM to clamp to -m 16G; calls=%v", calls)
 	}
+	// Single-GPU throwaway VM keeps the 16 GB floor.
+	f.m.HostRAMGB = 512
+	f.prepTap(t, "bench-1gpu")
+	if _, _, err := f.m.RunEphemeral(context.Background(), "bench-1gpu", "", "", []int{0}, "#!/bin/bash\n", time.Minute, nil); err != nil {
+		t.Fatalf("RunEphemeral(1gpu) = %v", err)
+	}
+	// Partial-host: an existing customer VM holds most RAM; throwaway VM shrinks to remaining free RAM.
+	f.m.HostRAMGB = 64 // ReserveRAMGB(64) = 8 -> 56 GB total for VMs
+	f.prepTap(t, "cust-1")
+	if _, err := f.m.Create(context.Background(), Spec{ID: "cust-1", GPUIndexes: []int{0}, VCPUs: 4, RAMGB: 44}); err != nil {
+		t.Fatalf("Create(cust-1) = %v", err)
+	}
+	f.prepTap(t, "bench-partial")
+	if _, _, err := f.m.RunEphemeral(context.Background(), "bench-partial", "", "", idxs[1:], "#!/bin/bash\n", time.Minute, nil); err != nil {
+		t.Fatalf("RunEphemeral(partial host) = %v", err)
+	}
+	f.host.mu.Lock()
+	calls = append([]string(nil), f.host.calls...)
+	f.host.mu.Unlock()
+	found1GPU16G, foundPartial12G := false, false
+	for _, c := range calls {
+		if strings.Contains(c, "bench-1gpu") && strings.Contains(c, "-m 16G") {
+			found1GPU16G = true
+		}
+		if strings.Contains(c, "bench-partial") && strings.Contains(c, "-m 12G") {
+			foundPartial12G = true
+		}
+	}
+	if !found1GPU16G {
+		t.Fatalf("expected 1-GPU throwaway VM to use -m 16G; calls=%v", calls)
+	}
+	if !foundPartial12G {
+		t.Fatalf("expected partial-host throwaway VM to clamp to remaining 12G; calls=%v", calls)
+	}
 }
