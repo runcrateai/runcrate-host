@@ -86,7 +86,7 @@ func (s QemuSpec) Args() []string {
 	for i, addr := range s.PassThrough {
 		rp := fmt.Sprintf("rp%d", i)
 		a = append(a,
-			"-device", fmt.Sprintf("pcie-root-port,id=%s,chassis=%d", rp, i+1),
+			"-device", fmt.Sprintf("pcie-root-port,id=%s,chassis=%d,io-reserve=0", rp, i+1),
 			"-device", fmt.Sprintf("vfio-pci,host=%s,bus=%s", addr, rp),
 		)
 	}

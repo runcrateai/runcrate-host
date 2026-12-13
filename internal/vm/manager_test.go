@@ -525,3 +525,118 @@ func TestReserveRAMGB(t *testing.T) {
 		}
 	}
 }
+
+func TestQemuSpecRootPortsDisableIOReserve(t *testing.T) {
+	// 8x HGX Hopper has 8 GPUs + 4 NVSwitches = 12 pcie-root-ports. Every root
+	// port must set io-reserve=0 so OVMF does not exhaust 16-bit PCI I/O space.
+	var devs []string
+	for i := 0; i < 12; i++ {
+		devs = append(devs, fmt.Sprintf("0000:%02x:00.0", 0x10+i))
+	}
+	args := strings.Join(QemuSpec{
+		Name: "hgx8", Dir: "/tmp/vm", VCPUs: 64, RAMGB: 512,
+		Disk: "/tmp/vm/disk.qcow2", Base: "/tmp/base.qcow2", Seed: "/tmp/vm/seed.iso",
+		Tap: "rc-hgx8", MAC: "52:54:00:00:00:01",
+		Firmware:    Firmware{Code: "/usr/share/OVMF/OVMF_CODE.fd", Vars: "/usr/share/OVMF/OVMF_VARS.fd"},
+		PassThrough: devs,
+		MMIO64MB:    4096 << 10,
+	}.Args(), " ")
+	for i, d := range devs {
+		wantRP := fmt.Sprintf("pcie-root-port,id=rp%d,chassis=%d,io-reserve=0", i, i+1)
+		if !strings.Contains(args, wantRP) {
+			t.Fatalf("missing %q in qemu args: %s", wantRP, args)
+		}
+		wantVFIO := fmt.Sprintf("vfio-pci,host=%s,bus=rp%d", d, i)
+		if !strings.Contains(args, wantVFIO) {
+			t.Fatalf("missing %q in qemu args: %s", wantVFIO, args)
+		}
+	}
+}
+
+func TestRunEphemeralScalesRAMForMultiGPU(t *testing.T) {
+	f := newFixture(t)
+	f.m.HostRAMGB = 512
+	f.m.HostThreads = 64
+	f.m.GPUs = nil
+	var idxs []int
+	for i := 0; i < 8; i++ {
+		addr := fmt.Sprintf("0000:%02x:00.0", 0x41+i)
+		d := filepath.Join(f.root, "sys/bus/pci/devices", addr)
+		_ = os.MkdirAll(d, 0o755)
+		_ = os.Symlink(filepath.Join(f.root, "sys/bus/pci/drivers/vfio-pci"), filepath.Join(d, "driver"))
+		_ = os.Symlink(filepath.Join(f.root, "sys/kernel/iommu_groups", fmt.Sprintf("%d", 20+i)), filepath.Join(d, "iommu_group"))
+		f.m.GPUs = append(f.m.GPUs, hw.GPU{Index: i, Address: addr, IOMMUGroup: fmt.Sprintf("%d", 20+i)})
+		idxs = append(idxs, i)
+	}
+	f.answerEphemeral(`{"ok":true,"gpus":[]}`)
+	f.prepTap(t, "bench-8gpu")
+	if _, _, err := f.m.RunEphemeral(context.Background(), "bench-8gpu", "", "", idxs, "#!/bin/bash\n", time.Minute, nil); err != nil {
+		t.Fatalf("RunEphemeral(8gpu) = %v", err)
+	}
+	f.host.mu.Lock()
+	calls := append([]string(nil), f.host.calls...)
+	f.host.mu.Unlock()
+	found32G := false
+	for _, c := range calls {
+		if strings.Contains(c, "qemu-system-x86_64") && strings.Contains(c, "-m 32G") {
+			found32G = true
+			break
+		}
+	}
+	if !found32G {
+		t.Fatalf("expected 8-GPU throwaway VM to use -m 32G; calls=%v", calls)
+	}
+	// Smaller host clamps the scaled RAM to HostRAMGB - ReserveRAMGB.
+	f.m.HostRAMGB = 24 // ReserveRAMGB(24) = 8 -> 16 GB max
+	f.prepTap(t, "bench-8gpu-small")
+	if _, _, err := f.m.RunEphemeral(context.Background(), "bench-8gpu-small", "", "", idxs, "#!/bin/bash\n", time.Minute, nil); err != nil {
+		t.Fatalf("RunEphemeral(8gpu small host) = %v", err)
+	}
+	f.host.mu.Lock()
+	calls = append([]string(nil), f.host.calls...)
+	f.host.mu.Unlock()
+	found16G := false
+	for _, c := range calls {
+		if strings.Contains(c, "bench-8gpu-small") && strings.Contains(c, "-m 16G") {
+			found16G = true
+			break
+		}
+	}
+	if !found16G {
+		t.Fatalf("expected small-host 8-GPU throwaway VM to clamp to -m 16G; calls=%v", calls)
+	}
+	// Single-GPU throwaway VM keeps the 16 GB floor.
+	f.m.HostRAMGB = 512
+	f.prepTap(t, "bench-1gpu")
+	if _, _, err := f.m.RunEphemeral(context.Background(), "bench-1gpu", "", "", []int{0}, "#!/bin/bash\n", time.Minute, nil); err != nil {
+		t.Fatalf("RunEphemeral(1gpu) = %v", err)
+	}
+	// Partial-host: an existing customer VM holds most RAM; throwaway VM shrinks to remaining free RAM.
+	f.m.HostRAMGB = 64 // ReserveRAMGB(64) = 8 -> 56 GB total for VMs
+	f.prepTap(t, "cust-1")
+	if _, err := f.m.Create(context.Background(), Spec{ID: "cust-1", GPUIndexes: []int{0}, VCPUs: 4, RAMGB: 44}); err != nil {
+		t.Fatalf("Create(cust-1) = %v", err)
+	}
+	f.prepTap(t, "bench-partial")
+	if _, _, err := f.m.RunEphemeral(context.Background(), "bench-partial", "", "", idxs[1:], "#!/bin/bash\n", time.Minute, nil); err != nil {
+		t.Fatalf("RunEphemeral(partial host) = %v", err)
+	}
+	f.host.mu.Lock()
+	calls = append([]string(nil), f.host.calls...)
+	f.host.mu.Unlock()
+	found1GPU16G, foundPartial12G := false, false
+	for _, c := range calls {
+		if strings.Contains(c, "bench-1gpu") && strings.Contains(c, "-m 16G") {
+			found1GPU16G = true
+		}
+		if strings.Contains(c, "bench-partial") && strings.Contains(c, "-m 12G") {
+			foundPartial12G = true
+		}
+	}
+	if !found1GPU16G {
+		t.Fatalf("expected 1-GPU throwaway VM to use -m 16G; calls=%v", calls)
+	}
+	if !foundPartial12G {
+		t.Fatalf("expected partial-host throwaway VM to clamp to remaining 12G; calls=%v", calls)
+	}
+}

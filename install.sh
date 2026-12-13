@@ -336,7 +336,7 @@ gpu_processes() {
 # GPU is sold; NVIDIA models only, since hosts are NVIDIA. When that list
 # changes, change this one: `make check-models APP=<web app checkout>` runs
 # both on every NVIDIA name in pci.ids and fails when they disagree.
-SOLD_MODELS="b200:B200 b300:B300 h200:H200 l40s:L40S l40:L40 l4:L4 a40:A40 a10:A10 a6000:A6000 a5000:A5000 a4000:A4000"
+SOLD_MODELS="b200:B200 b300:B300 l40s:L40S l40:L40 l4:L4 a40:A40 a10:A10 a6000:A6000 a5000:A5000 a4000:A4000"
 # GeForce cards sold, by exact model number (a 4090 D or 5070 Ti is not).
 SOLD_RTX="5090:RTX5090 4090:RTX4090 3090:RTX3090"
 
@@ -375,6 +375,10 @@ gpu_model() {
 	fi
 	if has_word h100 "$gw"; then
 		if has_word nvl "$gw"; then echo H100_nvl; else echo H100; fi
+		return 0
+	fi
+	if has_word h200 "$gw"; then
+		if has_word nvl "$gw"; then echo H200_nvl; else echo H200; fi
 		return 0
 	fi
 	gb=""
