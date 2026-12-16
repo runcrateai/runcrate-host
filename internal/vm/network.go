@@ -105,7 +105,7 @@ func (n *Network) Ruleset(partner []string) string {
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
 		iifname "rc-*" tcp dport %[2]d ct original ip daddr %[1]s accept
-		iifname "rc-*" ct state established,related accept
+		iifname "rc-*" ct state established,related ct direction reply accept
 		iifname "rc-*" drop
 		tcp dport %[2]d drop
 	}
@@ -117,7 +117,7 @@ func (n *Network) Ruleset(partner []string) string {
 		iifname "rc-*" ip daddr @bogons4 drop
 		iifname "rc-*" ip daddr @partner4 drop
 		iifname "rc-*" accept
-		oifname "rc-*" ct state established,related accept
+		oifname "rc-*" ct state established,related ct direction reply accept
 		oifname "rc-*" drop
 `, MetadataIP, MetadataPort, n.Subnet)
 	if n.ForwardWasOff {
@@ -245,8 +245,9 @@ func (n *Network) Reconcile(ctx context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	out, err := n.Run.Run(ctx, "nft", "list", "table", "inet", "runcrate_host")
+	tableChanged := err != nil || digest(out) != n.applied
 	partner := n.partnerNets()
-	if err == nil && digest(out) == n.applied && strings.Join(partner, ",") == strings.Join(n.partner, ",") {
+	if !tableChanged && strings.Join(partner, ",") == strings.Join(n.partner, ",") {
 		n.allowThroughIptables(ctx)
 		n.allowThroughForeignNft(ctx)
 		return nil
@@ -255,8 +256,23 @@ func (n *Network) Reconcile(ctx context.Context) error {
 		n.cutVMs(ctx)
 		return fmt.Errorf("firewall missing and can't be restored, VMs cut off: %w", err)
 	}
+	if tableChanged {
+		n.flushConntrack(ctx)
+	}
 	n.restoreVMs(ctx)
 	return nil
+}
+
+// flushConntrack clears best-effort conntrack flows involving the VM subnet
+// after the firewall table was flushed or altered, so no connection opened
+// during the gap survives the reload.
+func (n *Network) flushConntrack(ctx context.Context) {
+	if n.Subnet == nil {
+		return
+	}
+	cidr := n.Subnet.String()
+	_, _ = n.Run.Run(ctx, "conntrack", "-D", "-s", cidr)
+	_, _ = n.Run.Run(ctx, "conntrack", "-D", "-d", cidr)
 }
 
 // FirewallChanges signals nftables changes on the host (`nft monitor`), so a

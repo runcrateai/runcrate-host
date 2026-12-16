@@ -68,7 +68,7 @@ struct Chunk {
 static std::vector<Chunk> grab(size_t* total) {
   std::vector<Chunk> v;
   *total = 0;
-  const size_t sizes[] = {512ull << 20, 64ull << 20, 8ull << 20, 2ull << 20};
+  const size_t sizes[] = {512ull << 20, 64ull << 20, 8ull << 20, 2ull << 20, 512ull << 10, 128ull << 10, 64ull << 10};
   for (size_t sz : sizes) {
     for (;;) {
       uint64_t* p = nullptr;

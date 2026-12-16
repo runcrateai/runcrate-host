@@ -302,4 +302,17 @@ rm -f "$G/id"
 out=$(cd "$T/cwd" && PATH="$G:$ORIG_PATH" sh "$REPO/install.sh" --name --check 2>&1) && fail "--name --check went on: $out"
 has "--name needs a value" "--name --check"
 [ ! -s "$T/mutations" ] || fail "--name --check ran a mutating command"
+
+# 11. ssh_weak_settings warns on active PasswordAuthentication/PermitRootLogin yes (respecting drop-in order).
+mkdir -p "$T/ssh/sshd_config.d"
+SSHD_CONFIG_FILE="$T/ssh/sshd_config"
+printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\n' > "$SSHD_CONFIG_FILE"
+[ -z "$(ssh_weak_settings)" ] || fail "clean sshd_config flagged: $(ssh_weak_settings)"
+printf 'PasswordAuthentication yes\n' > "$T/ssh/sshd_config.d/50-cloud-init.conf"
+case "$(ssh_weak_settings)" in *"PasswordAuthentication yes"*) ;; *) fail "drop-in PasswordAuthentication yes missed: $(ssh_weak_settings)" ;; esac
+printf 'PasswordAuthentication no\n' > "$T/ssh/sshd_config.d/01-override.conf"
+[ -z "$(ssh_weak_settings)" ] || fail "earlier drop-in no should win: $(ssh_weak_settings)"
+printf 'PermitRootLogin yes\n' > "$SSHD_CONFIG_FILE"
+case "$(ssh_weak_settings)" in *"PermitRootLogin yes"*) ;; *) fail "PermitRootLogin yes missed: $(ssh_weak_settings)" ;; esac
+
 echo "ok: install.sh keeps the IOMMU boot loader file, its checks and --check report the fake machines, and --check changes nothing"

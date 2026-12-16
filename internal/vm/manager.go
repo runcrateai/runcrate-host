@@ -254,7 +254,7 @@ func (m *Manager) Load(ctx context.Context, resume bool) error {
 		if strings.HasPrefix(e.Name(), ".wipe-") {
 			p := filepath.Join(m.DataDir, "vms", e.Name())
 			m.wg.Add(1)
-			go func() { defer m.wg.Done(); m.wipeDir(p) }()
+			go func() { defer m.wg.Done(); _ = m.wipeDir(p) }()
 			continue
 		}
 		id, ok := strings.CutPrefix(e.Name(), ".rec-")
@@ -333,12 +333,26 @@ func (m *Manager) setState(r *Record, state, msg string) {
 
 // List reports customer VMs for the heartbeat, refreshing each one's state
 // from systemd.
-// StopAll stops every VM's QEMU and keeps the records and disks (the host
-// was delisted; uninstall wipes them).
+// ScrubEnabled reports whether GPU VRAM scrubbing is armed for customer VMs.
+func (m *Manager) ScrubEnabled() bool { return m.Scrub }
+
+// StopAll stops every VM's QEMU and keeps the records and disks.
 func (m *Manager) StopAll(ctx context.Context) {
 	for _, id := range m.IDs() {
 		if _, err := m.Run.Run(ctx, "systemctl", "stop", unit(id)); err != nil {
 			m.Log.Error("stop vm", "vm", id, "err", err)
+		}
+	}
+}
+
+// StopAndWipeAll stops every VM, tears down its network/VFIO, and wipes its
+// disk and cloud-init seed (used when the host credential is revoked or the
+// host is delisted so customer disks and tokens never linger on disk).
+func (m *Manager) StopAndWipeAll(ctx context.Context) {
+	ctx = context.WithoutCancel(ctx)
+	for _, id := range m.IDs() {
+		if err := m.destroyOne(ctx, id, false); err != nil {
+			m.Log.Error("stop and wipe vm", "vm", id, "err", err)
 		}
 	}
 }
@@ -860,6 +874,8 @@ func (m *Manager) confinement(user, dir string, groups []string) []string {
 		"--property=ReadWritePaths=" + dir,
 		"--property=ProtectHome=yes",
 		"--property=PrivateTmp=yes",
+		"--property=PrivateIPC=yes",
+		"--property=InaccessiblePaths=/dev/shm",
 		"--property=ProtectKernelTunables=yes",
 		"--property=ProtectKernelModules=yes",
 		"--property=ProtectKernelLogs=yes",
@@ -872,6 +888,7 @@ func (m *Manager) confinement(user, dir string, groups []string) []string {
 		"--property=RestrictSUIDSGID=yes",
 		"--property=SystemCallArchitectures=native",
 		"--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+		"--property=IPAddressDeny=any",
 		"--property=DevicePolicy=closed",
 		"--property=DeviceAllow=/dev/kvm rw",
 		"--property=DeviceAllow=/dev/net/tun rw",
@@ -917,6 +934,10 @@ func (m *Manager) Reclaim(id string, deadline time.Time) error {
 // scrubbed in the background before they can be used again; until then a
 // create_vm on them waits.
 func (m *Manager) Destroy(ctx context.Context, id string) error {
+	return m.destroyOne(ctx, id, true)
+}
+
+func (m *Manager) destroyOne(ctx context.Context, id string, runScrub bool) error {
 	if !ValidID(id) {
 		return fmt.Errorf("bad vm_id %q", id)
 	}
@@ -930,7 +951,7 @@ func (m *Manager) Destroy(ctx context.Context, id string) error {
 		return nil
 	}
 	gpus := append([]int{}, r.GPUIndexes...)
-	scrub := m.Scrub && !r.Ephemeral && r.Started && len(gpus) > 0
+	scrub := runScrub && m.Scrub && !r.Ephemeral && r.Started && len(gpus) > 0
 	if scrub {
 		// Remember the scrub before anything else, so a crash or restart at
 		// any point still does it.
@@ -975,7 +996,9 @@ func (m *Manager) Destroy(ctx context.Context, id string) error {
 	if err := os.Rename(m.dir(id), wipe); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("move disk aside: %w", err)
 	}
-	m.wipeDir(wipe)
+	if err := m.wipeDir(wipe); err != nil {
+		return fmt.Errorf("wipe vm dir: %w", err)
+	}
 	if err := os.Remove(m.recPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		m.Log.Error("remove vm record", "vm", id, "err", err)
 	}
@@ -1081,14 +1104,21 @@ func (m *Manager) scrub(ctx context.Context, after string, gpus []int) {
 	}
 }
 
+// MinVRAMScrubRatio is the smallest share of visible GPU memory a scrub or
+// benchmark must overwrite and verify before the GPU may be rented again.
+const MinVRAMScrubRatio = 0.90
+
 // checkScrub requires one passing entry per scrubbed GPU, matched by UUID
-// when the host knows it: a GPU missing from the VM was not wiped.
+// when the host knows it, and covering at least MinVRAMScrubRatio of VRAM:
+// a missing GPU or partial allocation was not wiped.
 func (m *Manager) checkScrub(out []byte, gpus []int) error {
 	var res struct {
 		OK   bool `json:"ok"`
 		GPUs []struct {
-			UUID string `json:"uuid"`
-			OK   bool   `json:"ok"`
+			UUID        string  `json:"uuid"`
+			OK          bool    `json:"ok"`
+			VRAMGB      float64 `json:"vram_gb"`
+			MemTestedGB float64 `json:"mem_tested_gb"`
 		} `json:"gpus"`
 		Error string `json:"error"`
 	}
@@ -1101,16 +1131,30 @@ func (m *Manager) checkScrub(out []byte, gpus []int) error {
 	if len(res.GPUs) != len(gpus) {
 		return fmt.Errorf("scrub saw %d GPUs, expected %d", len(res.GPUs), len(gpus))
 	}
-	seen := map[string]bool{}
+	seen := map[string]float64{}
 	for _, g := range res.GPUs {
 		if !g.OK {
 			return fmt.Errorf("scrub failed on %s", g.UUID)
 		}
-		seen[strings.ToLower(g.UUID)] = true
+		if g.VRAMGB <= 0 || g.MemTestedGB < g.VRAMGB*MinVRAMScrubRatio {
+			return fmt.Errorf("scrub on %s only covered %.2f/%.2f GB VRAM", g.UUID, g.MemTestedGB, g.VRAMGB)
+		}
+		seen[strings.ToLower(g.UUID)] = g.MemTestedGB
 	}
 	for _, idx := range gpus {
-		if gpu, ok := m.gpu(idx); ok && gpu.UUID != "" && !seen[strings.ToLower(gpu.UUID)] {
-			return fmt.Errorf("gpu %d (%s) was not in the scrub", idx, gpu.UUID)
+		gpu, ok := m.gpu(idx)
+		if !ok {
+			continue
+		}
+		if gpu.UUID != "" {
+			tested, found := seen[strings.ToLower(gpu.UUID)]
+			if !found {
+				return fmt.Errorf("gpu %d (%s) was not in the scrub", idx, gpu.UUID)
+			}
+			// Host-known VRAM (raw spec) may exceed ECC-adjusted totalGlobalMem by ~7%.
+			if gpu.VRAMGB > 0 && tested < float64(gpu.VRAMGB)*0.85 {
+				return fmt.Errorf("gpu %d (%s) scrub covered %.2f GB vs expected %d GB", idx, gpu.UUID, tested, gpu.VRAMGB)
+			}
 		}
 	}
 	return nil
@@ -1210,21 +1254,51 @@ func (m *Manager) Busy() bool {
 	return len(m.vms) > 0 || len(m.busy) > 0
 }
 
-// wipeDir overwrites every regular file with zeros, syncs, and deletes the
-// directory, so a customer's disk doesn't linger on the partner's drive.
-func (m *Manager) wipeDir(dir string) {
-	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
+// wipeDir overwrites every regular file with zeros, syncs, and deletes it so a
+// customer's disk doesn't linger on the partner's drive. If zeroing any file
+// fails, that file is left in place (not silently unlinked) and an error is
+// returned so Destroy fails closed and retries can finish the wipe.
+func (m *Manager) wipeDir(dir string) error {
+	var firstErr error
+	walkErr := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if err := zeroFile(p); err != nil {
 			m.Log.Error("wipe", "file", p, "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			return nil
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.Log.Error("remove wiped file", "file", p, "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 		return nil
 	})
-	if err := os.RemoveAll(dir); err != nil {
-		m.Log.Error("remove vm dir", "dir", dir, "err", err)
+	if walkErr != nil && !errors.Is(walkErr, os.ErrNotExist) && firstErr == nil {
+		firstErr = walkErr
 	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := os.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		m.Log.Error("remove vm dir", "dir", dir, "err", err)
+		return err
+	}
+	return nil
 }
 
 func zeroFile(p string) error {

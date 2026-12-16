@@ -240,7 +240,7 @@ func TestGuestPowerOffShowsStopped(t *testing.T) {
 func TestDestroyWipesAndScrubsBeforeReuse(t *testing.T) {
 	f := newFixture(t)
 	f.m.Scrub = true
-	f.answerEphemeral(`{"ok":true,"mode":"scrub","gpus":[{"uuid":"GPU-a","ok":true}]}`)
+	f.answerEphemeral(`{"ok":true,"mode":"scrub","gpus":[{"uuid":"GPU-a","ok":true,"vram_gb":80,"mem_tested_gb":79.2}]}`)
 	for _, id := range []string{"vm-a", "vm-b", "scrub-vm-a"} {
 		f.prepTap(t, id)
 	}
@@ -478,8 +478,9 @@ func TestRulesetIsolatesVMs(t *testing.T) {
 		`elements = { 203.0.113.0/26, 198.51.100.1/32 }`,
 		`fib saddr . iif oif missing drop`,
 		`ip saddr != 10.254.0.0/16 drop`,
+		`iifname "rc-*" ct state established,related ct direction reply accept`,
 		`iifname "rc-*" drop`, // VM to host
-		`oifname "rc-*" ct state established,related accept`,
+		`oifname "rc-*" ct state established,related ct direction reply accept`,
 		`oifname "rc-*" drop`, // nothing new into a VM
 		`redirect to :980`,    // metadata
 		`"192.168.0.0/16"`, `10.0.0.0/8`, `172.16.0.0/12`, `169.254.0.0/16`, `100.64.0.0/10`,
@@ -638,5 +639,119 @@ func TestRunEphemeralScalesRAMForMultiGPU(t *testing.T) {
 	}
 	if !foundPartial12G {
 		t.Fatalf("expected partial-host throwaway VM to clamp to remaining 12G; calls=%v", calls)
+	}
+}
+
+func TestPartialVRAMScrubHoldsTheGPU(t *testing.T) {
+	f := newFixture(t)
+	f.m.Scrub = true
+	f.m.GPUs[0].UUID = "GPU-a"
+	f.m.GPUs[0].VRAMGB = 80
+	// Only 0.02 GB out of 80 GB scrubbed: must fail checkScrub and hold the GPU.
+	f.answerEphemeral(`{"ok":true,"mode":"scrub","gpus":[{"uuid":"GPU-a","ok":true,"vram_gb":80,"mem_tested_gb":0.02}]}`)
+	f.prepTap(t, "vm-a")
+	f.prepTap(t, "vm-b")
+	ctx := context.Background()
+	if _, err := f.m.Create(ctx, spec("vm-a", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Destroy(ctx, "vm-a"); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if !f.m.HeldGPUs()[0] {
+		t.Fatal("partial-VRAM scrub did not hold GPU 0")
+	}
+	if _, err := f.m.Create(ctx, spec("vm-b", 0)); err == nil || !strings.Contains(err.Error(), "held back") {
+		t.Fatalf("partially scrubbed GPU was rented: %v", err)
+	}
+}
+
+func TestConfinementIsolatesIPCShmAndIP(t *testing.T) {
+	m := &Manager{QemuUser: "runcrate-vm"}
+	args := strings.Join(m.confinement("runcrate-vm-0", "/var/lib/runcrate-host/vms/vm-1", []string{"/dev/vfio/20"}), " ")
+	for _, want := range []string{
+		"--property=PrivateIPC=yes",
+		"--property=InaccessiblePaths=/dev/shm",
+		"--property=IPAddressDeny=any",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("confinement missing %q:\n%s", want, args)
+		}
+	}
+}
+
+func TestStopAndWipeAllRemovesDisksAndSeeds(t *testing.T) {
+	f := newFixture(t)
+	f.m.Scrub = true
+	f.prepTap(t, "vm-a")
+	ctx := context.Background()
+	if _, err := f.m.Create(ctx, spec("vm-a", 0)); err != nil {
+		t.Fatal(err)
+	}
+	f.m.StopAndWipeAll(ctx)
+	if _, err := os.Stat(filepath.Join(f.m.DataDir, "vms/vm-a")); !os.IsNotExist(err) {
+		t.Fatal("vm dir still exists after StopAndWipeAll")
+	}
+	if _, err := os.Stat(f.m.recPath("vm-a")); !os.IsNotExist(err) {
+		t.Fatal("vm record still exists after StopAndWipeAll")
+	}
+	if _, err := os.Stat(f.m.scrubMarker("vm-a")); !os.IsNotExist(err) {
+		t.Fatal("StopAndWipeAll must not start background scrubs on a revoked host")
+	}
+	if len(f.m.IDs()) != 0 {
+		t.Fatalf("IDs left after StopAndWipeAll: %v", f.m.IDs())
+	}
+}
+
+func TestWipeDirFailsClosedWithoutUnlinkingOnError(t *testing.T) {
+	f := newFixture(t)
+	dir := filepath.Join(f.m.DataDir, "vms/.wipe-ro")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(dir, "seed.iso")
+	if err := os.WriteFile(secret, []byte("customer-token"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(secret, 0o600) }()
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0400 write refusal")
+	}
+	if err := f.m.wipeDir(dir); err == nil {
+		t.Fatal("wipeDir succeeded on unwritable file")
+	}
+	if _, err := os.Stat(secret); err != nil {
+		t.Fatalf("unwiped file was unlinked despite zeroFile error: %v", err)
+	}
+	// Once writable again, retry wipes and removes cleanly.
+	if err := os.Chmod(secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.wipeDir(dir); err != nil {
+		t.Fatalf("retry wipeDir failed: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("wiped dir still exists after retry")
+	}
+}
+
+func TestScriptsResetMIGAndCheckModes(t *testing.T) {
+	bench := BenchScript(IsolationTargets{})
+	for name, script := range map[string]string{"scrub": ScrubScript, "bench": bench} {
+		for _, want := range []string{
+			`nvidia-smi mig -i "$i" -dci`,
+			`nvidia-smi mig -i "$i" -dgi`,
+			`nvidia-smi -i "$i" -mig 0`,
+			`nvidia-smi -i "$i" -c DEFAULT`,
+			`GPU modes could not be reset:`,
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("%s script missing %q", name, want)
+			}
+		}
+		if strings.Index(script, `mig -i "$i" -dgi`) > strings.Index(script, `-mig 0`) {
+			t.Fatalf("%s script must destroy MIG instances before -mig 0", name)
+		}
 	}
 }

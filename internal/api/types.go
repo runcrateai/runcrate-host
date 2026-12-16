@@ -109,6 +109,7 @@ type HeartbeatRequest struct {
 	GPUs         []GPUStatus `json:"gpus"`
 	VMs          []VMStatus  `json:"vms"`
 	Load         Load        `json:"load"`
+	ScrubGPUs    *bool       `json:"scrub_gpus,omitempty"`
 }
 
 // Command is one queued command carried by a heartbeat answer.

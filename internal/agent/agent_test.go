@@ -116,9 +116,10 @@ type fakeVMs struct {
 	ephGPUs    [][]int
 	ephOut     []byte
 	ephErr     error
-	free       []int // FreeGPUs' answer when set
-	cleared    []int
-	held       map[int]bool
+	free          []int // FreeGPUs' answer when set
+	cleared       []int
+	held          map[int]bool
+	scrubDisabled bool
 }
 
 func newFakeVMs() *fakeVMs {
@@ -195,6 +196,12 @@ func (v *fakeVMs) Hold(g []int) {
 	for _, i := range g {
 		v.held[i] = true
 	}
+}
+
+func (v *fakeVMs) ScrubEnabled() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return !v.scrubDisabled
 }
 
 func (v *fakeVMs) RunEphemeral(ctx context.Context, id, owner, image string, gpus []int, script string, timeout time.Duration, during func(context.Context, string)) ([]byte, string, error) {
@@ -621,7 +628,7 @@ func TestBenchmarkLeavesOutGPUsTakenDuringTheDownload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cp := newFakeCP(t)
 			vms := newFakeVMs()
-			vms.ephOut = []byte(`{"ok":true,"gpus":[{"ordinal":0,"name":"H100","uuid":"GPU-a","vram_gb":80,"mem_ok":true,"matmul_ok":true}]}`)
+			vms.ephOut = []byte(`{"ok":true,"gpus":[{"ordinal":0,"name":"H100","uuid":"GPU-a","vram_gb":80,"mem_ok":true,"mem_tested_gb":79.2,"matmul_ok":true}]}`)
 			a := newAgent(t, cp, vms, filepath.Join(t.TempDir(), "state.json"))
 			a.Images = &fakeImages{vms: vms, takeFree: tc.left}
 			cp.queue(44, api.KindBenchmark, map[string]any{"image_version": "20261101-1"})
@@ -643,5 +650,41 @@ func TestBenchmarkLeavesOutGPUsTakenDuringTheDownload(t *testing.T) {
 				t.Fatalf("held %v cleared %v: gpu 1 belongs to the create", vms.held, vms.cleared)
 			}
 		})
+	}
+}
+
+func TestDestroyReportsWipedFalseAndHeartbeatReportsScrubWhenDisabled(t *testing.T) {
+	cp := newFakeCP(t)
+	vms := newFakeVMs()
+	vms.scrubDisabled = true
+	vms.vms["vm-no-scrub"] = api.VMStatus{VMID: "vm-no-scrub", State: "running", GPUIndexes: []int{0}}
+	a := newAgent(t, cp, vms, filepath.Join(t.TempDir(), "state.json"))
+	cp.queue(50, api.KindDestroyVM, map[string]any{"vm_id": "vm-no-scrub"})
+	tickUntil(t, a, func() bool { return len(cp.resultsFor(50)) > 0 })
+	r := cp.resultsFor(50)[0]
+	if r.Status != "done" || r.Result.(map[string]any)["wiped"] != false {
+		t.Fatalf("destroy result with scrub disabled = %+v, want wiped=false", r)
+	}
+	hb := cp.heartbeats[0]
+	if hb.ScrubGPUs == nil || *hb.ScrubGPUs {
+		t.Fatalf("heartbeat scrub_gpus = %v, want false", hb.ScrubGPUs)
+	}
+}
+
+func TestBenchmarkRejectsPartialVRAMCoverage(t *testing.T) {
+	cp := newFakeCP(t)
+	vms := newFakeVMs()
+	vms.free = []int{0}
+	vms.held[0] = true
+	vms.ephOut = []byte(`{"ok":true,"gpus":[{"ordinal":0,"name":"H100","uuid":"GPU-a","vram_gb":80,"mem_ok":true,"mem_tested_gb":0.02,"matmul_ok":true}]}`)
+	a := newAgent(t, cp, vms, filepath.Join(t.TempDir(), "state.json"))
+	cp.queue(51, api.KindBenchmark, map[string]any{})
+	tickUntil(t, a, func() bool { return len(cp.resultsFor(51)) > 0 })
+	if len(vms.cleared) != 0 {
+		t.Fatalf("partial-VRAM benchmark cleared hold: %v", vms.cleared)
+	}
+	b := cp.benchmarks[0]
+	if len(b.GPUs) != 1 || b.GPUs[0].MemOK || !strings.Contains(b.GPUs[0].Error, "only covered") {
+		t.Fatalf("gpu = %+v, want MemOK=false with coverage error", b.GPUs)
 	}
 }

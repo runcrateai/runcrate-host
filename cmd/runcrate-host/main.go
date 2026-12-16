@@ -598,9 +598,9 @@ func cmdRun(ctx context.Context, dir string, log *slog.Logger) error {
 		cancel()
 		mgrCancel()
 		if errors.Is(err, api.ErrUnauthorized) {
-			// Revoked or delisted: nothing may keep running for customers.
-			log.Error("host credential rejected; stopping every VM", "err", err)
-			rt.mgr.StopAll(context.Background())
+			// Revoked or delisted: stop every VM and wipe customer disks/seeds.
+			log.Error("host credential rejected; stopping and wiping every VM", "err", err)
+			rt.mgr.StopAndWipeAll(context.Background())
 		}
 		return err
 	}
