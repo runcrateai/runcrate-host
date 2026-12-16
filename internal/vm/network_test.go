@@ -1,6 +1,12 @@
 package vm
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+)
 
 // Lines as nft 1.0.9's `nft monitor` printed them on Ubuntu 24.04 during a
 // `nft flush ruleset` and a blocklist update.
@@ -49,5 +55,68 @@ func TestDropChains(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("dropChains = %v, want %v", got, want)
 		}
+	}
+}
+
+type fakeNetRunner struct {
+	calls   []string
+	missing bool
+	table   []byte
+}
+
+func (f *fakeNetRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
+	if name == "nft" && len(args) >= 2 && args[0] == "list" && args[1] == "table" {
+		if f.missing {
+			return nil, errors.New("No such file or directory")
+		}
+		return f.table, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeNetRunner) RunInput(ctx context.Context, in []byte, name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
+	if name == "nft" {
+		f.missing = false
+		f.table = append([]byte(nil), in...)
+	}
+	return nil, nil
+}
+
+func TestReconcileFlushesConntrackOnRestore(t *testing.T) {
+	_, subnet, _ := net.ParseCIDR("10.254.0.0/16")
+	r := &fakeNetRunner{}
+	n := &Network{Subnet: subnet, Run: r, Connected: func() []string { return []string{"192.0.2.0/24"} }}
+	if err := n.apply(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.calls = nil
+	// Steady state: no conntrack flush.
+	if err := n.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range r.calls {
+		if strings.HasPrefix(c, "conntrack ") {
+			t.Fatalf("unexpected conntrack flush in steady state: %v", r.calls)
+		}
+	}
+	// Simulate partner `nft flush ruleset`: Reconcile restores table and flushes VM subnet conntrack flows.
+	r.missing = true
+	r.calls = nil
+	if err := n.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var gotSrc, gotDst bool
+	for _, c := range r.calls {
+		if c == "conntrack -D -s 10.254.0.0/16" {
+			gotSrc = true
+		}
+		if c == "conntrack -D -d 10.254.0.0/16" {
+			gotDst = true
+		}
+	}
+	if !gotSrc || !gotDst {
+		t.Fatalf("expected conntrack flush for 10.254.0.0/16 src & dst, got calls: %v", r.calls)
 	}
 }

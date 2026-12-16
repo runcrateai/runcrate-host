@@ -154,7 +154,9 @@ write_files:
       # First-boot apt runs (the launch script) must not race unattended-upgrades.
       systemctl disable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true
       apt-get purge -y unattended-upgrades || true
-      printf 'datasource_list: [NoCloud, None]\n' > /etc/cloud/cloud.cfg.d/90-runcrate.cfg
+      # 99-runcrate.cfg sorts after Ubuntu's 90_dpkg.cfg ('-' < '_' in ASCII, so 90-runcrate.cfg was overridden).
+      rm -f /etc/cloud/cloud.cfg.d/90_dpkg.cfg
+      printf 'datasource_list: [NoCloud, None]\n' > /etc/cloud/cloud.cfg.d/99-runcrate.cfg
       echo "runcrate-vm $VERSION" > /etc/runcrate-image
       apt-get clean
       rm -rf /var/lib/apt/lists/* /root/gpubench.cu /tmp/*

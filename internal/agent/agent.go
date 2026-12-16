@@ -36,6 +36,7 @@ type VMs interface {
 	HeldGPUs() map[int]bool
 	ClearHold(gpus []int)
 	Hold(gpus []int)
+	ScrubEnabled() bool
 	RunEphemeral(ctx context.Context, id, owner, image string, gpus []int, script string, timeout time.Duration, during func(ctx context.Context, guestIP string)) ([]byte, string, error)
 }
 
@@ -195,12 +196,14 @@ func (a *Agent) Tick(ctx context.Context) error {
 			gpus[i].Health = "degraded"
 		}
 	}
+	scrub := a.VMs.ScrubEnabled()
 	resp, err := a.API.Heartbeat(ctx, api.HeartbeatRequest{
 		At:           time.Now().UTC(),
 		AgentVersion: a.Version,
 		GPUs:         gpus,
 		VMs:          a.VMs.List(ctx),
 		Load:         load,
+		ScrubGPUs:    &scrub,
 	})
 	if err != nil {
 		return err
@@ -389,7 +392,7 @@ func (a *Agent) handle(ctx context.Context, c api.Command) (any, error) {
 		if err := a.VMs.Destroy(ctx, p.VMID); err != nil {
 			return nil, err
 		}
-		return map[string]any{"vm_id": p.VMID, "wiped": true}, nil
+		return map[string]any{"vm_id": p.VMID, "wiped": a.VMs.ScrubEnabled()}, nil
 
 	case api.KindReclaimNotice:
 		p, err := decode[api.ReclaimNotice](c.Payload)
@@ -464,6 +467,7 @@ type vmGPU struct {
 type vmBench struct {
 	OK        bool                 `json:"ok"`
 	Error     string               `json:"error"`
+	ModeError bool                 `json:"mode_error"`
 	GPUs      []vmGPU              `json:"gpus"`
 	Topo      string               `json:"topo"`
 	NVLink    string               `json:"nvlink"`
@@ -563,25 +567,33 @@ func (a *Agent) benchmark(ctx context.Context, cmdID int64, p api.Benchmark) (an
 			for _, idx := range free {
 				name, uuid, vram := a.DevGPUs(idx)
 				vb.GPUs = append(vb.GPUs, vmGPU{Ordinal: len(vb.GPUs), Name: name, UUID: uuid, VRAMGB: float64(vram),
-					MemOK: true, MatmulOK: true, NvidiaSMI: "devnopassthrough: not measured"})
+					MemOK: true, MemTestedGB: float64(vram), MatmulOK: true, NvidiaSMI: "devnopassthrough: not measured"})
 			}
 		}
 		for idx, v := range a.matchGPUs(free, vb.GPUs) {
 			g := api.BenchmarkGPU{Index: idx, PCIeAddress: a.Host.GPUAddress(idx), Error: gpuErr}
+			vramCovered := false
 			if v != nil {
 				g = api.BenchmarkGPU{
 					Index: idx, Name: v.Name, UUID: v.UUID, VRAMGB: int(v.VRAMGB + 0.5), PCIeAddress: a.Host.GPUAddress(idx),
 					MemOK: v.MemOK, MemTestedGB: v.MemTestedGB, MatmulTFLOPSFP16: v.MatmulTFLOPSFP16, MatmulOK: v.MatmulOK,
 					NvidiaSMI: clip(v.NvidiaSMI, smiCap(len(free))), Error: clip(v.Error, 500),
 				}
+				vramCovered = v.VRAMGB > 0 && v.MemTestedGB >= v.VRAMGB*vm.MinVRAMScrubRatio
+				if g.MemOK && !vramCovered {
+					g.MemOK = false
+					if g.Error == "" {
+						g.Error = fmt.Sprintf("memtest only covered %.2f/%.2f GB VRAM", v.MemTestedGB, v.VRAMGB)
+					}
+				}
 			} else if gpuErr == "" {
 				g.Error = "gpu not visible inside the benchmark vm"
 			}
 			switch {
-			case g.MemOK && g.MatmulOK:
+			case g.MemOK && g.MatmulOK && vramCovered:
 				passed = append(passed, idx)
-			case gpuErr == "":
-				// The VM ran and this GPU failed its checks (not a boot or
+			case gpuErr == "" || vb.ModeError:
+				// The VM ran and this GPU failed its checks or mode reset (not a boot or
 				// image problem, which says nothing about the GPU).
 				failed = append(failed, idx)
 			}

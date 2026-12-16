@@ -153,6 +153,7 @@ run_case() {
 		OS_RELEASE="$M/os-release"; CPUINFO="$M/cpuinfo"; MEMINFO="$M/meminfo"; KERNEL_CMDLINE="$M/cmdline"
 		PCI_DEVICES="$M/devices"; IOMMU_GROUPS="$M/groups"; DMI_DIR="$M/dmi"; ACPI_TABLES="$M/acpi"
 		KVM_DEV="$M/kvm"; PCI_IDS="$M/pci.ids"; CONF_DIR="$M/etc"; DEFAULT_DATA_DIR="$M/data"
+		SSHD_CONFIG_FILE="$M/sshd_config"
 		if run_check; then echo "exit=0"; else echo "exit=1"; fi
 	) 2>&1
 }
@@ -302,4 +303,46 @@ rm -f "$G/id"
 out=$(cd "$T/cwd" && PATH="$G:$ORIG_PATH" sh "$REPO/install.sh" --name --check 2>&1) && fail "--name --check went on: $out"
 has "--name needs a value" "--name --check"
 [ ! -s "$T/mutations" ] || fail "--name --check ran a mutating command"
+
+# 11. ssh_weak_settings warns on active PasswordAuthentication/PermitRootLogin yes (respecting drop-in order, Match blocks, quotes, and dirs).
+mkdir -p "$T/ssh/sshd_config.d" "$T/ssh/sshd_config.d/99-dir.conf"
+SSHD_CONFIG_FILE="$T/ssh/sshd_config"
+# Match-only directives with no preceding global directives must be ignored (proves Match guard is active).
+printf 'Match User deploy\nPasswordAuthentication yes\nPermitRootLogin yes\n' > "$SSHD_CONFIG_FILE"
+[ -z "$(ssh_weak_settings)" ] || fail "Match-scoped settings without global directives flagged: $(ssh_weak_settings)"
+# A Match block in an earlier drop-in must not hide a global setting in a later file (FNR==1 resets Match state).
+printf 'Match User deploy\nPasswordAuthentication yes\n' > "$T/ssh/sshd_config.d/10-match.conf"
+printf 'PasswordAuthentication yes\n' > "$T/ssh/sshd_config.d/20-global.conf"
+case "$(ssh_weak_settings)" in *"PasswordAuthentication yes"*) ;; *) fail "global drop-in after Match drop-in missed: $(ssh_weak_settings)" ;; esac
+rm -f "$T/ssh/sshd_config.d/10-match.conf" "$T/ssh/sshd_config.d/20-global.conf"
+printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\n' > "$SSHD_CONFIG_FILE"
+[ -z "$(ssh_weak_settings)" ] || fail "clean sshd_config flagged: $(ssh_weak_settings)"
+printf 'PasswordAuthentication "yes"\n' > "$T/ssh/sshd_config.d/50-cloud-init.conf"
+case "$(ssh_weak_settings)" in *"PasswordAuthentication yes"*) ;; *) fail "quoted drop-in PasswordAuthentication yes missed: $(ssh_weak_settings)" ;; esac
+printf 'PasswordAuthentication no\n' > "$T/ssh/sshd_config.d/01-override.conf"
+[ -z "$(ssh_weak_settings)" ] || fail "earlier drop-in no should win: $(ssh_weak_settings)"
+printf 'PermitRootLogin yes\n' > "$SSHD_CONFIG_FILE"
+case "$(ssh_weak_settings)" in *"PermitRootLogin yes"*) ;; *) fail "PermitRootLogin yes missed: $(ssh_weak_settings)" ;; esac
+
+# 12. data_fs_type terminates on non-existent relative paths and run_check warns on CoW filesystems (zfs/btrfs).
+_=$(data_fs_type "no-such-rel/sub/dir")
+mkdir -p "$T/cowbin"
+cat > "$T/cowbin/df" <<EOF
+#!/bin/sh
+if [ "\$1" = "-PT" ]; then
+	printf '%s\n' 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
+	printf '%s\n' '/dev/zvol zfs 100 10 90 10% /'
+	exit 0
+fi
+exec "$T/bin/df" "\$@"
+EOF
+chmod +x "$T/cowbin/df"
+got_fs=$(PATH="$T/cowbin:$ORIG_PATH" data_fs_type "$M/data")
+[ "$got_fs" = "zfs" ] || fail "data_fs_type with fake zfs df = '$got_fs', want 'zfs'"
+new_machine
+dev 0000:41:00.0 0x10de 0x2330 0x030200 nvidia 20
+dev 0000:41:00.1 0x10de 0x22ba 0x040300 snd_hda_intel 20
+out=$(PATH="$T/cowbin:$PATH" run_case)
+has "WARN  Data directory $M/data is on zfs (copy-on-write)" "CoW filesystem warning"
+
 echo "ok: install.sh keeps the IOMMU boot loader file, its checks and --check report the fake machines, and --check changes nothing"

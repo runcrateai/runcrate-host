@@ -36,6 +36,7 @@ DMI_DIR=/sys/class/dmi/id
 ACPI_TABLES=/sys/firmware/acpi/tables
 MEMINFO=/proc/meminfo
 KVM_DEV=/dev/kvm
+SSHD_CONFIG_FILE=/etc/ssh/sshd_config
 # Where Debian and Ubuntu keep pci.ids; the agent reads the first one found too
 # (internal/hw/pci.go DefaultPCIIDsPaths).
 PCI_IDS="/usr/share/misc/pci.ids /usr/share/hwdata/pci.ids /usr/share/pci.ids"
@@ -227,7 +228,7 @@ uninstall() {
 	step "Done"
 	say "runcrate-host is removed and every GPU is back with the host. The GPUs reach your own"
 	say "driver now (or after a reboot if nothing was loaded). Packages it installed (qemu, ovmf,"
-	say "nftables, iperf3) are left in place. If the machine is still in your Runcrate dashboard,"
+	say "nftables, conntrack, iperf3) are left in place. If the machine is still in your Runcrate dashboard,"
 	say "remove it there too (Hosts, then its menu, Remove)."
 }
 
@@ -559,7 +560,7 @@ check_iommu() {
 install_packages() {
 	step "Installing KVM and QEMU"
 	need=""
-	for p in qemu-system-x86 qemu-utils ovmf genisoimage nftables pciutils iperf3 curl ca-certificates openssl; do
+	for p in qemu-system-x86 qemu-utils ovmf genisoimage nftables conntrack pciutils iperf3 curl ca-certificates openssl; do
 		dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || need="$need $p"
 	done
 	if [ -d /sys/class/infiniband ] && [ -n "$(ls -A /sys/class/infiniband 2>/dev/null)" ]; then
@@ -766,6 +767,44 @@ count_entries() {
 	echo "$c"
 }
 
+# data_fs_type DIR: lowercase filesystem type of DIR (or its nearest existing ancestor) on GNU df.
+data_fs_type() {
+	p=$1
+	while [ ! -d "$p" ]; do
+		parent=$(dirname "$p")
+		[ "$parent" != "$p" ] || break
+		p=$parent
+	done
+	out=$(df -PT "$p" 2>/dev/null) || return 0
+	printf '%s\n' "$out" | awk 'NR==2 {print tolower($2)}'
+}
+
+# ssh_weak_settings: lists enabled host SSH password/root-password auth settings (empty when clean or unreadable).
+ssh_weak_settings() {
+	out=""
+	if [ "$SSHD_CONFIG_FILE" = /etc/ssh/sshd_config ] && [ "$(id -u)" -eq 0 ] && command -v sshd >/dev/null 2>&1; then
+		cfg=$(sshd -T 2>/dev/null || true)
+		if [ -n "$cfg" ]; then
+			printf '%s\n' "$cfg" | grep -qiE '^passwordauthentication yes$' && out="${out:+$out, }PasswordAuthentication yes"
+			printf '%s\n' "$cfg" | grep -qiE '^permitrootlogin yes$' && out="${out:+$out, }PermitRootLogin yes"
+			printf '%s\n' "$out"
+			return 0
+		fi
+	fi
+	set --
+	if [ -d "${SSHD_CONFIG_FILE}.d" ]; then
+		for f in "${SSHD_CONFIG_FILE}.d"/*.conf; do [ -f "$f" ] && [ -r "$f" ] && set -- "$@" "$f"; done
+	fi
+	[ -f "$SSHD_CONFIG_FILE" ] && [ -r "$SSHD_CONFIG_FILE" ] && set -- "$@" "$SSHD_CONFIG_FILE"
+	[ $# -gt 0 ] || return 0
+	# OpenSSH takes the first setting seen before any Match block across drop-ins then sshd_config (tolower works in mawk, gawk and BSD awk).
+	pa=$(awk 'FNR==1{m=0} {l=tolower($0); sub(/^[[:space:]]+/,"",l); if (l ~ /^match([[:space:]]|$)/) {m=1; next} if (m) next; if (l ~ /^passwordauthentication[[:space:]=]+/) {sub(/^passwordauthentication[[:space:]=]+/,"",l); split(l,a,/[[:space:]]+/); gsub(/^"|"$/,"",a[1]); print a[1]; exit}}' "$@" 2>/dev/null || true)
+	pr=$(awk 'FNR==1{m=0} {l=tolower($0); sub(/^[[:space:]]+/,"",l); if (l ~ /^match([[:space:]]|$)/) {m=1; next} if (m) next; if (l ~ /^permitrootlogin[[:space:]=]+/) {sub(/^permitrootlogin[[:space:]=]+/,"",l); split(l,a,/[[:space:]]+/); gsub(/^"|"$/,"",a[1]); print a[1]; exit}}' "$@" 2>/dev/null || true)
+	[ "$pa" = yes ] && out="${out:+$out, }PasswordAuthentication yes"
+	[ "$pr" = yes ] && out="${out:+$out, }PermitRootLogin yes"
+	printf '%s\n' "$out"
+}
+
 # holds_other_files DIR: DIR has entries besides a fresh filesystem's
 # lost+found, so the agent would refuse it as its data directory.
 holds_other_files() {
@@ -928,6 +967,15 @@ run_check() {
 		elif [ ! -f "$dir/.runcrate-host-data" ] && holds_other_files "$dir"; then
 			report FAIL "Data directory $dir holds other files" "choose a new or empty directory with --data-dir: the agent never shares one with other files" "data directory not empty"
 		fi
+	fi
+	fstype=$(data_fs_type "$dir")
+	case "$fstype" in
+		zfs|btrfs)
+			report WARN "Data directory $dir is on $fstype (copy-on-write): zeroing VM disks may not overwrite old blocks in place" "use ext4 or xfs for --data-dir so wiped customer disks overwrite in place" ;;
+	esac
+	weak_ssh=$(ssh_weak_settings)
+	if [ -n "$weak_ssh" ]; then
+		report WARN "Host SSH allows $weak_ssh" "disable password and root-password SSH login (PasswordAuthentication no, PermitRootLogin prohibit-password)"
 	fi
 
 	for u in https://get.runcrate.ai/host.version https://www.runcrate.ai/; do

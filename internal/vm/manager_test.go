@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -240,7 +241,7 @@ func TestGuestPowerOffShowsStopped(t *testing.T) {
 func TestDestroyWipesAndScrubsBeforeReuse(t *testing.T) {
 	f := newFixture(t)
 	f.m.Scrub = true
-	f.answerEphemeral(`{"ok":true,"mode":"scrub","gpus":[{"uuid":"GPU-a","ok":true}]}`)
+	f.answerEphemeral(`{"ok":true,"mode":"scrub","gpus":[{"uuid":"GPU-a","ok":true,"vram_gb":80,"mem_tested_gb":79.2}]}`)
 	for _, id := range []string{"vm-a", "vm-b", "scrub-vm-a"} {
 		f.prepTap(t, id)
 	}
@@ -478,8 +479,9 @@ func TestRulesetIsolatesVMs(t *testing.T) {
 		`elements = { 203.0.113.0/26, 198.51.100.1/32 }`,
 		`fib saddr . iif oif missing drop`,
 		`ip saddr != 10.254.0.0/16 drop`,
+		`iifname "rc-*" ct state established,related ct direction reply accept`,
 		`iifname "rc-*" drop`, // VM to host
-		`oifname "rc-*" ct state established,related accept`,
+		`oifname "rc-*" ct state established,related ct direction reply accept`,
 		`oifname "rc-*" drop`, // nothing new into a VM
 		`redirect to :980`,    // metadata
 		`"192.168.0.0/16"`, `10.0.0.0/8`, `172.16.0.0/12`, `169.254.0.0/16`, `100.64.0.0/10`,
@@ -638,5 +640,221 @@ func TestRunEphemeralScalesRAMForMultiGPU(t *testing.T) {
 	}
 	if !foundPartial12G {
 		t.Fatalf("expected partial-host throwaway VM to clamp to remaining 12G; calls=%v", calls)
+	}
+}
+
+func TestPartialVRAMScrubHoldsTheGPU(t *testing.T) {
+	f := newFixture(t)
+	f.m.Scrub = true
+	f.m.GPUs[0].UUID = "GPU-a"
+	f.m.GPUs[0].VRAMGB = 80
+	// Only 0.02 GB out of 80 GB scrubbed: must fail checkScrub and hold the GPU.
+	f.answerEphemeral(`{"ok":true,"mode":"scrub","gpus":[{"uuid":"GPU-a","ok":true,"vram_gb":80,"mem_tested_gb":0.02}]}`)
+	f.prepTap(t, "vm-a")
+	f.prepTap(t, "vm-b")
+	ctx := context.Background()
+	if _, err := f.m.Create(ctx, spec("vm-a", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Destroy(ctx, "vm-a"); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if !f.m.HeldGPUs()[0] {
+		t.Fatal("partial-VRAM scrub did not hold GPU 0")
+	}
+	if _, err := f.m.Create(ctx, spec("vm-b", 0)); err == nil || !strings.Contains(err.Error(), "held back") {
+		t.Fatalf("partially scrubbed GPU was rented: %v", err)
+	}
+	// Host-known VRAM branch: 59/60 GB passes 90% of reported vram_gb, but fails 85% of host's 80 GB spec.
+	if err := f.m.checkScrub([]byte(`{"ok":true,"gpus":[{"uuid":"GPU-a","ok":true,"vram_gb":60,"mem_tested_gb":59}]}`), []int{0}); err == nil || !strings.Contains(err.Error(), "vs expected 80 GB") {
+		t.Fatalf("expected host-known VRAM mismatch error, got: %v", err)
+	}
+}
+
+type fakeVersionRunner struct {
+	version string
+}
+
+func (f fakeVersionRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && len(args) == 1 && args[0] == "--version" {
+		return []byte(f.version), nil
+	}
+	return nil, nil
+}
+func (f fakeVersionRunner) RunInput(ctx context.Context, _ []byte, name string, args ...string) ([]byte, error) {
+	return f.Run(ctx, name, args...)
+}
+
+func TestConfinementIsolatesIPCShmAndIP(t *testing.T) {
+	// Ubuntu 24.04 (systemd 255): includes PrivateIPC=yes.
+	m255 := &Manager{QemuUser: "runcrate-vm", Run: fakeVersionRunner{version: "systemd 255 (255.4-1ubuntu8.4)\n"}}
+	args255 := strings.Join(m255.confinement("runcrate-vm-0", "/var/lib/runcrate-host/vms/vm-1", []string{"/dev/vfio/20"}), " ")
+	for _, want := range []string{
+		"--property=PrivateIPC=yes",
+		"--property=InaccessiblePaths=/dev/shm",
+		"--property=IPAddressDeny=any",
+	} {
+		if !strings.Contains(args255, want) {
+			t.Fatalf("systemd 255 confinement missing %q:\n%s", want, args255)
+		}
+	}
+	// Ubuntu 22.04 (systemd 249): must omit PrivateIPC=yes (added in systemd 250) while keeping /dev/shm and IPAddressDeny.
+	m249 := &Manager{QemuUser: "runcrate-vm", Run: fakeVersionRunner{version: "systemd 249 (249.11-0ubuntu3.12)\n"}}
+	args249 := strings.Join(m249.confinement("runcrate-vm-0", "/var/lib/runcrate-host/vms/vm-1", []string{"/dev/vfio/20"}), " ")
+	if strings.Contains(args249, "PrivateIPC") {
+		t.Fatalf("systemd 249 confinement must not include PrivateIPC:\n%s", args249)
+	}
+	for _, want := range []string{"--property=InaccessiblePaths=/dev/shm", "--property=IPAddressDeny=any"} {
+		if !strings.Contains(args249, want) {
+			t.Fatalf("systemd 249 confinement missing %q:\n%s", want, args249)
+		}
+	}
+}
+
+func TestStopAndWipeAllRemovesDisksAndSeeds(t *testing.T) {
+	f := newFixture(t)
+	f.m.Scrub = true
+	f.prepTap(t, "vm-a")
+	ctx := context.Background()
+	if _, err := f.m.Create(ctx, spec("vm-a", 0)); err != nil {
+		t.Fatal(err)
+	}
+	f.m.StopAndWipeAll(ctx)
+	if _, err := os.Stat(filepath.Join(f.m.DataDir, "vms/vm-a")); !os.IsNotExist(err) {
+		t.Fatal("vm dir still exists after StopAndWipeAll")
+	}
+	if _, err := os.Stat(f.m.recPath("vm-a")); !os.IsNotExist(err) {
+		t.Fatal("vm record still exists after StopAndWipeAll")
+	}
+	if _, err := os.Stat(f.m.scrubMarker("vm-a")); !os.IsNotExist(err) {
+		t.Fatal("StopAndWipeAll must not start background scrubs on a revoked host")
+	}
+	if !f.m.HeldGPUs()[0] {
+		t.Fatal("StopAndWipeAll must hold unscrubbed GPUs of started customer VMs")
+	}
+	if len(f.m.IDs()) != 0 {
+		t.Fatalf("IDs left after StopAndWipeAll: %v", f.m.IDs())
+	}
+}
+
+func TestWipeDirFailsClosedWithoutUnlinkingOnError(t *testing.T) {
+	f := newFixture(t)
+	dir := filepath.Join(f.m.DataDir, "vms/.wipe-ro")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(dir, "seed.iso")
+	if err := os.WriteFile(secret, []byte("customer-token"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(secret, 0o600) }()
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0400 write refusal")
+	}
+	if err := f.m.wipeDir(dir); err == nil {
+		t.Fatal("wipeDir succeeded on unwritable file")
+	}
+	if _, err := os.Stat(secret); err != nil {
+		t.Fatalf("unwiped file was unlinked despite zeroFile error: %v", err)
+	}
+	// Once writable again, retry wipes and removes cleanly.
+	if err := os.Chmod(secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.wipeDir(dir); err != nil {
+		t.Fatalf("retry wipeDir failed: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("wiped dir still exists after retry")
+	}
+}
+
+func TestScriptsResetMIGAndCheckModes(t *testing.T) {
+	bench := BenchScript(IsolationTargets{})
+	for name, script := range map[string]string{"scrub": ScrubScript, "bench": bench} {
+		for _, want := range []string{
+			`nvidia-smi mig -i "$i" -dci`,
+			`nvidia-smi mig -i "$i" -dgi`,
+			`nvidia-smi -i "$i" -mig 0`,
+			`nvidia-smi -i "$i" -c DEFAULT`,
+			`GPU modes could not be reset:`,
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("%s script missing %q", name, want)
+			}
+		}
+		if strings.Index(script, `mig -i "$i" -dgi`) > strings.Index(script, `-mig 0`) {
+			t.Fatalf("%s script must destroy MIG instances before -mig 0", name)
+		}
+	}
+	// Execute gpuModeReset under real bash with stubbed nvidia-smi/systemctl/lspci.
+	runReset := func(t *testing.T, beforeModes, afterModes string) (string, []string) {
+		t.Helper()
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "bin")
+		_ = os.MkdirAll(bin, 0o755)
+		logPath := filepath.Join(dir, "calls.log")
+		resetFlag := filepath.Join(dir, "reset-done")
+		_ = os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(fmt.Sprintf(`#!/bin/bash
+echo "nvidia-smi $*" >> %q
+if [ "$1" = "--query-gpu=index" ]; then printf "0\n"; exit 0; fi
+if [ "$1" = "--query-gpu=index,ecc.mode.current,ecc.mode.pending,mig.mode.current,mig.mode.pending" ]; then
+  if [ -f %q ]; then printf '%%s\n' %q; else printf '%%s\n' %q; fi
+  exit 0
+fi
+if [ "$1" = "-r" ]; then touch %q; fi
+exit 0
+`, logPath, resetFlag, afterModes, beforeModes, resetFlag)), 0o755)
+		_ = os.WriteFile(filepath.Join(bin, "systemctl"), []byte(fmt.Sprintf("#!/bin/bash\necho \"systemctl $*\" >> %q\n", logPath)), 0o755)
+		_ = os.WriteFile(filepath.Join(bin, "lspci"), []byte("#!/bin/bash\nexit 1\n"), 0o755)
+		cmd := exec.Command("bash", "-c", "set -u\n"+gpuModeReset+"\nprintf '%s' \"$mode_err\"")
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("gpuModeReset exited with error: %v (%s)", err, out)
+		}
+		callsBytes, _ := os.ReadFile(logPath)
+		return string(out), strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+	}
+
+	// Non-ECC / non-MIG workstation card reporting [Not Supported] / N/A must pass without reset.
+	errMsg, calls := runReset(t, "0, N/A, N/A, [Not Supported], [Not Supported]", "0, N/A, N/A, [Not Supported], [Not Supported]")
+	if errMsg != "" {
+		t.Fatalf("non-ECC/non-MIG card failed mode_err=%q calls=%v", errMsg, calls)
+	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "nvidia-smi -r") || strings.HasPrefix(c, "systemctl stop") {
+			t.Fatalf("non-ECC/non-MIG card unexpectedly triggered reset/daemon stop: %q (calls=%v)", c, calls)
+		}
+	}
+	// Empty nvidia-smi mode query output must fail closed rather than silently passing.
+	if emptyErr, _ := runReset(t, "", ""); !strings.Contains(emptyErr, "no GPUs returned by nvidia-smi") {
+		t.Fatalf("empty modes output should fail closed, got mode_err=%q", emptyErr)
+	}
+	// Pending ECC change must stop daemons BEFORE nvidia-smi -r and restart nvidia-persistenced after.
+	errMsg, calls = runReset(t, "0, Disabled, Enabled, Disabled, Disabled", "0, Enabled, Enabled, Disabled, Disabled")
+	if errMsg != "" {
+		t.Fatalf("pending ECC reset failed mode_err=%q calls=%v", errMsg, calls)
+	}
+	stopIdx, resetIdx, startIdx := -1, -1, -1
+	for i, c := range calls {
+		if strings.HasPrefix(c, "systemctl stop nvidia-fabricmanager.service nvidia-persistenced.service") && stopIdx < 0 {
+			stopIdx = i
+		}
+		if c == "nvidia-smi -r -i 0" && resetIdx < 0 {
+			resetIdx = i
+		}
+		if c == "systemctl start nvidia-persistenced.service" && startIdx < 0 {
+			startIdx = i
+		}
+	}
+	if stopIdx < 0 || resetIdx < 0 || startIdx < 0 || !(stopIdx < resetIdx && resetIdx < startIdx) {
+		t.Fatalf("expected daemon stop < nvidia-smi -r < daemon start, got calls=%v", calls)
+	}
+	// Stuck ECC disabled after reset must report mode_err without glob-expanding brackets.
+	stuckErr, _ := runReset(t, "0, Disabled, Enabled, [Not Supported], [Not Supported]", "0, Disabled, Enabled, [Not Supported], [Not Supported]")
+	if !strings.Contains(stuckErr, "gpu 0: ecc Disabled, mig [Not Supported]") {
+		t.Fatalf("unexpected stuck mode_err=%q", stuckErr)
 	}
 }

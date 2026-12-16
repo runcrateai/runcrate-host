@@ -68,7 +68,7 @@ The installer refuses a token file that is not owned by root or that anyone else
 Every step checks before it changes anything, so running it again is safe.
 
 1. Checks the OS, CPU virtualization, the GPUs and the IOMMU.
-2. Installs QEMU/KVM, OVMF, nftables, genisoimage and iperf3 (and perftest when InfiniBand is present).
+2. Installs QEMU/KVM, OVMF, nftables, conntrack, genisoimage and iperf3 (and perftest when InfiniBand is present).
 3. Creates the unprivileged `runcrate-vm` user and group, with a udev rule giving group `kvm` access to `/dev/vhost-net`. Each VM's QEMU runs confined as its own user (`runcrate-vm-<slot>`, group `runcrate-vm`, in `kvm`), which the agent adds on first use, so one VM can't reach another's disk, sockets or process.
 4. Downloads the agent, checks its ed25519 signature against Runcrate's release key with `openssl` (it refuses a download that isn't signed), and installs it at `/usr/local/bin/runcrate-host`. The `--binary PATH` option, for testing, installs a local build instead, with no signature check.
 5. Takes the GPUs off the host: stops `nvidia-persistenced` and `nvidia-fabricmanager` if they run, and moves each GPU (and the other functions of its card, such as HDMI audio) to `vfio-pci`. When Runcrate gets every GPU, a modprobe rule also claims them at boot before any host driver.
@@ -131,7 +131,7 @@ Customers get a VM, never a process on your machine. What keeps them in it:
 What the design protects:
 
 - **The host from the customer.** Customer code runs only inside a KVM VM with the GPUs passed through by VFIO. The VM gets an egress-only routed /30, no inbound connections, and no route to the host, its networks, private ranges or anything in `blocked_cidrs`. Its QEMU runs as an unprivileged user of its own, under QEMU's seccomp sandbox (`-sandbox on`, no spawning or privilege changes).
-- **Customers from each other.** There is no VM-to-VM traffic and no shared layer 2. After each rental the VM's disk is overwritten with zeros and deleted, and a throwaway VM overwrites the GPUs' memory before they are rented again. This assumes the host runs the unmodified agent with its default config: the GPU scrub is the `scrub_gpus` setting (on by default), which the host can turn off, and the agent does not report that setting to Runcrate.
+- **Customers from each other.** There is no VM-to-VM traffic and no shared layer 2. After each rental the VM's disk is overwritten with zeros and deleted, and a throwaway VM resets GPU modes and overwrites the GPUs' memory before they are rented again. This assumes the host runs the unmodified agent with its default config: the GPU scrub is the `scrub_gpus` setting (on by default), which the agent reports to Runcrate on heartbeats and destroy results so a host with scrubbing turned off is not sold.
 - **Customers and hosts from a bad agent update.** Updates and VM images must be signed with Runcrate's release key, and the agent refuses an update that is not newer than the version it runs.
 
 What it does not protect: **a host owner with root can read and change everything on the machine**: a customer VM's memory and disk, its first-boot script and any credentials in it, its unencrypted traffic, and the agent itself. That holds for any VM on hardware someone else runs. There is no confidential computing (encrypted, attested VMs) today.
@@ -210,7 +210,7 @@ The agent only uses a data directory carrying its marker, `.runcrate-host-data`:
 curl -fsSL https://get.runcrate.ai/host | sudo sh -s -- --uninstall
 ```
 
-This stops every VM, overwrites and deletes their disks, removes the VM network and firewall table, gives every GPU back to the host (your NVIDIA driver picks them up again, or after a reboot), turns `nvidia-persistenced` back on if the installer stopped it, removes the boot and udev rules and the IOMMU GRUB line it added, the `runcrate-vm` users and group, the agent and its config. In the data directory (only one carrying the agent's marker) it deletes only what the agent created (`vms/`, `images/`, `holds/`, `state.json`, `gpus-cache.json`), and the directory itself only if that leaves it empty. Packages it installed (qemu, ovmf, nftables, iperf3) are left in place. Delist the host in your dashboard as well.
+This stops every VM, overwrites and deletes their disks, removes the VM network and firewall table, gives every GPU back to the host (your NVIDIA driver picks them up again, or after a reboot), turns `nvidia-persistenced` back on if the installer stopped it, removes the boot and udev rules and the IOMMU GRUB line it added, the `runcrate-vm` users and group, the agent and its config. In the data directory (only one carrying the agent's marker) it deletes only what the agent created (`vms/`, `images/`, `holds/`, `state.json`, `gpus-cache.json`), and the directory itself only if that leaves it empty. Packages it installed (qemu, ovmf, nftables, conntrack, iperf3) are left in place. Delist the host in your dashboard as well.
 
 ## Development
 
