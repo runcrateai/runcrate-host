@@ -819,11 +819,21 @@ exit 0
 	}
 
 	// Non-ECC / non-MIG workstation card reporting [Not Supported] / N/A must pass without reset.
-	if errMsg, calls := runReset(t, "0, N/A, N/A, [Not Supported], [Not Supported]", "0, N/A, N/A, [Not Supported], [Not Supported]"); errMsg != "" {
+	errMsg, calls := runReset(t, "0, N/A, N/A, [Not Supported], [Not Supported]", "0, N/A, N/A, [Not Supported], [Not Supported]")
+	if errMsg != "" {
 		t.Fatalf("non-ECC/non-MIG card failed mode_err=%q calls=%v", errMsg, calls)
 	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "nvidia-smi -r") || strings.HasPrefix(c, "systemctl stop") {
+			t.Fatalf("non-ECC/non-MIG card unexpectedly triggered reset/daemon stop: %q (calls=%v)", c, calls)
+		}
+	}
+	// Empty nvidia-smi mode query output must fail closed rather than silently passing.
+	if emptyErr, _ := runReset(t, "", ""); !strings.Contains(emptyErr, "no GPUs returned by nvidia-smi") {
+		t.Fatalf("empty modes output should fail closed, got mode_err=%q", emptyErr)
+	}
 	// Pending ECC change must stop daemons BEFORE nvidia-smi -r and restart nvidia-persistenced after.
-	errMsg, calls := runReset(t, "0, Disabled, Enabled, Disabled, Disabled", "0, Enabled, Enabled, Disabled, Disabled")
+	errMsg, calls = runReset(t, "0, Disabled, Enabled, Disabled, Disabled", "0, Enabled, Enabled, Disabled, Disabled")
 	if errMsg != "" {
 		t.Fatalf("pending ECC reset failed mode_err=%q calls=%v", errMsg, calls)
 	}

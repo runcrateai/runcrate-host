@@ -307,8 +307,16 @@ has "--name needs a value" "--name --check"
 # 11. ssh_weak_settings warns on active PasswordAuthentication/PermitRootLogin yes (respecting drop-in order, Match blocks, quotes, and dirs).
 mkdir -p "$T/ssh/sshd_config.d" "$T/ssh/sshd_config.d/99-dir.conf"
 SSHD_CONFIG_FILE="$T/ssh/sshd_config"
-printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\nMatch User deploy\nPasswordAuthentication yes\nPermitRootLogin yes\n' > "$SSHD_CONFIG_FILE"
-[ -z "$(ssh_weak_settings)" ] || fail "Match-scoped settings or clean sshd_config flagged: $(ssh_weak_settings)"
+# Match-only directives with no preceding global directives must be ignored (proves Match guard is active).
+printf 'Match User deploy\nPasswordAuthentication yes\nPermitRootLogin yes\n' > "$SSHD_CONFIG_FILE"
+[ -z "$(ssh_weak_settings)" ] || fail "Match-scoped settings without global directives flagged: $(ssh_weak_settings)"
+# A Match block in an earlier drop-in must not hide a global setting in a later file (FNR==1 resets Match state).
+printf 'Match User deploy\nPasswordAuthentication yes\n' > "$T/ssh/sshd_config.d/10-match.conf"
+printf 'PasswordAuthentication yes\n' > "$T/ssh/sshd_config.d/20-global.conf"
+case "$(ssh_weak_settings)" in *"PasswordAuthentication yes"*) ;; *) fail "global drop-in after Match drop-in missed: $(ssh_weak_settings)" ;; esac
+rm -f "$T/ssh/sshd_config.d/10-match.conf" "$T/ssh/sshd_config.d/20-global.conf"
+printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\n' > "$SSHD_CONFIG_FILE"
+[ -z "$(ssh_weak_settings)" ] || fail "clean sshd_config flagged: $(ssh_weak_settings)"
 printf 'PasswordAuthentication "yes"\n' > "$T/ssh/sshd_config.d/50-cloud-init.conf"
 case "$(ssh_weak_settings)" in *"PasswordAuthentication yes"*) ;; *) fail "quoted drop-in PasswordAuthentication yes missed: $(ssh_weak_settings)" ;; esac
 printf 'PasswordAuthentication no\n' > "$T/ssh/sshd_config.d/01-override.conf"
@@ -319,7 +327,7 @@ case "$(ssh_weak_settings)" in *"PermitRootLogin yes"*) ;; *) fail "PermitRootLo
 # 12. data_fs_type terminates on non-existent relative paths and run_check warns on CoW filesystems (zfs/btrfs).
 _=$(data_fs_type "no-such-rel/sub/dir")
 mkdir -p "$T/cowbin"
-printf '#!/bin/sh\nif [ "$1" = "-PT" ]; then printf "Filesystem Type 1024-blocks Used Available Capacity Mounted on\\n/dev/zvol zfs 100 10 90 10%% /\\n"; exit 0; fi\nexec /bin/df "$@"\n' > "$T/cowbin/df"
+printf '#!/bin/sh\nif [ "$1" = "-PT" ]; then printf "Filesystem Type 1024-blocks Used Available Capacity Mounted on\\n/dev/zvol zfs 100 10 90 10%% /\\n"; exit 0; fi\nexec "%s/bin/df" "$@"\n' "$T" > "$T/cowbin/df"
 chmod +x "$T/cowbin/df"
 got_fs=$(PATH="$T/cowbin:$ORIG_PATH" data_fs_type "$M/data")
 [ "$got_fs" = "zfs" ] || fail "data_fs_type with fake zfs df = '$got_fs', want 'zfs'"

@@ -1028,6 +1028,11 @@ func (m *Manager) destroyOne(ctx context.Context, id string, runScrub bool) erro
 	if err := m.wipeDir(wipe); err != nil {
 		return fmt.Errorf("wipe vm dir: %w", err)
 	}
+	if !scrub && !runScrub && m.Scrub && !r.Ephemeral && r.Started && len(gpus) > 0 {
+		// Revocation/delist skipped the slow scrub: persist the GPU hold on disk BEFORE
+		// removing the VM record so a crash in between never releases unscrubbed GPUs.
+		m.Hold(gpus)
+	}
 	if err := os.Remove(m.recPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		m.Log.Error("remove vm record", "vm", id, "err", err)
 	}
@@ -1046,10 +1051,6 @@ func (m *Manager) destroyOne(ctx context.Context, id string, runScrub bool) erro
 	m.mu.Unlock()
 	if scrub {
 		m.startScrub(id, gpus)
-	} else if !runScrub && m.Scrub && !r.Ephemeral && r.Started && len(gpus) > 0 {
-		// Revocation/delist skipped the slow scrub: keep the GPUs held on disk so
-		// they are never rented unscrubbed if the host is later re-enabled.
-		m.Hold(gpus)
 	}
 	return nil
 }

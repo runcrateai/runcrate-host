@@ -61,7 +61,10 @@ fi
 bad=$(modes | awk -F',[[:space:]]*' '
   function ok_ecc(v) { return v == "Enabled" || v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
   function ok_mig(v) { return v == "Disabled" || v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
+  /^[[:space:]]*$/ { next }
+  { seen++ }
   !ok_ecc($2) || !ok_mig($4) { printf "gpu %s: ecc %s, mig %s; ", $1, $2, $4 }
+  END { if (seen == 0) printf "no GPUs returned by nvidia-smi; " }
 ')
 if [ -n "$bad" ]; then
   mode_err="GPU modes could not be reset: ${bad%; }"
