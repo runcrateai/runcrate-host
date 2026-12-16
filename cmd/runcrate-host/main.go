@@ -598,6 +598,8 @@ func cmdRun(ctx context.Context, dir string, log *slog.Logger) error {
 		cancel()
 		mgrCancel()
 		if errors.Is(err, api.ErrUnauthorized) {
+			// Wait for cancelling background scrubs/wipes before stopping and wiping VMs.
+			rt.mgr.Wait()
 			// Revoked or delisted: stop every VM and wipe customer disks/seeds.
 			log.Error("host credential rejected; stopping and wiping every VM", "err", err)
 			rt.mgr.StopAndWipeAll(context.Background())

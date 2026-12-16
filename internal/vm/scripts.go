@@ -36,8 +36,8 @@ say "driver: ${drv_err:-ok}"
 const gpuModeReset = `
 mode_err=""
 modes() { nvidia-smi --query-gpu=index,ecc.mode.current,ecc.mode.pending,mig.mode.current,mig.mode.pending --format=csv,noheader 2>/dev/null; }
-n=$(nvidia-smi -L 2>/dev/null | wc -l)
-for i in $(seq 0 $((n - 1))); do
+idxs=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null || true)
+for i in $idxs; do
   nvidia-smi mig -i "$i" -dci >/dev/null 2>&1 || true
   nvidia-smi mig -i "$i" -dgi >/dev/null 2>&1 || true
   nvidia-smi -i "$i" -mig 0 >/dev/null 2>&1 || true
@@ -47,13 +47,24 @@ for i in $(seq 0 $((n - 1))); do
   nvidia-smi -i "$i" -rmc >/dev/null 2>&1 || true
   nvidia-smi -i "$i" -rac >/dev/null 2>&1 || true
 done
-# Pending ECC or MIG changes take effect on a GPU reset.
-modes | while IFS=', ' read -r i ec ep mc mp; do
-  if [ "$ec" != "$ep" ] || [ "$mc" != "$mp" ]; then nvidia-smi -r -i "$i" >/dev/null 2>&1 || true; fi
-done
-bad=$(modes | awk -F', ' '($2 != "Enabled" && $2 != "[N/A]") || ($4 != "Disabled" && $4 != "[N/A]") {print "gpu " $1 ": ecc " $2 ", mig " $4}')
+# Pending ECC or MIG changes take effect on a GPU reset. Stop daemons holding
+# /dev/nvidia* first so nvidia-smi -r succeeds, then restart them.
+need_reset=$(modes | awk -F',[[:space:]]*' '$2 != $3 || $4 != $5 {print $1}')
+if [ -n "$need_reset" ]; then
+  systemctl stop nvidia-fabricmanager.service nvidia-persistenced.service >/dev/null 2>&1 || true
+  for i in $need_reset; do
+    nvidia-smi -r -i "$i" >/dev/null 2>&1 || true
+  done
+  systemctl start nvidia-persistenced.service >/dev/null 2>&1 || true
+  if lspci -nd 10de: 2>/dev/null | grep -q ' 0680:'; then systemctl start nvidia-fabricmanager.service || true; sleep 10; fi
+fi
+bad=$(modes | awk -F',[[:space:]]*' '
+  function ok_ecc(v) { return v == "Enabled" || v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
+  function ok_mig(v) { return v == "Disabled" || v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
+  !ok_ecc($2) || !ok_mig($4) { printf "gpu %s: ecc %s, mig %s; ", $1, $2, $4 }
+')
 if [ -n "$bad" ]; then
-  mode_err="GPU modes could not be reset: $(echo $bad)"
+  mode_err="GPU modes could not be reset: ${bad%; }"
 fi
 `
 
@@ -83,12 +94,14 @@ func BenchScript(t IsolationTargets) string {
 
 const benchGPUs = `
 say "isolation checks done"
+mode_err=""
 if [ -z "$drv_err" ]; then
 ` + gpuModeReset + `
-  if [ -n "$mode_err" ]; then drv_err="$mode_err"; fi
 fi
 if [ -n "$drv_err" ]; then
   python3 -c 'import json,sys; print(json.dumps({"ok": False, "error": sys.argv[1][:500], "gpus": []}))' "$drv_err" > "$out/gpus.json"
+elif [ -n "$mode_err" ]; then
+  python3 -c 'import json,sys; print(json.dumps({"ok": False, "error": sys.argv[1][:500], "mode_error": True, "gpus": []}))' "$mode_err" > "$out/gpus.json"
 else
   say gpubench
   # Well inside the host's 30 min budget, so a wedged GPU still reports.

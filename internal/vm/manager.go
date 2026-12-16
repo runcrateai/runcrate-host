@@ -158,12 +158,14 @@ type Manager struct {
 	// Ctx bounds background scrubs; cancel it at shutdown.
 	Ctx context.Context
 
-	mu      sync.Mutex
-	vms     map[string]*Record
-	busy    map[int]string  // gpu index -> vm id, or "scrub:<vm id>"
-	scrubOK map[int]bool    // false after a failed scrub: GPU held back
-	scrubs  map[string]bool // vm ids whose scrub was started in this run
-	wg      sync.WaitGroup
+	mu          sync.Mutex
+	vms         map[string]*Record
+	busy        map[int]string  // gpu index -> vm id, or "scrub:<vm id>"
+	scrubOK     map[int]bool    // false after a failed scrub: GPU held back
+	scrubs      map[string]bool // vm ids whose scrub was started in this run
+	wg          sync.WaitGroup
+	systemdOnce sync.Once
+	systemdVer  int
 }
 
 func (m *Manager) init() {
@@ -331,8 +333,6 @@ func (m *Manager) setState(r *Record, state, msg string) {
 	}
 }
 
-// List reports customer VMs for the heartbeat, refreshing each one's state
-// from systemd.
 // ScrubEnabled reports whether GPU VRAM scrubbing is armed for customer VMs.
 func (m *Manager) ScrubEnabled() bool { return m.Scrub }
 
@@ -369,6 +369,8 @@ func (m *Manager) IDs() []string {
 	return out
 }
 
+// List reports customer VMs for the heartbeat, refreshing each one's state
+// from systemd.
 func (m *Manager) List(ctx context.Context) []api.VMStatus {
 	m.mu.Lock()
 	m.init()
@@ -856,6 +858,31 @@ func (m *Manager) takeBack(groups []string) {
 	}
 }
 
+// systemdVersion detects the host systemd major version once (0 if unknown).
+// PrivateIPC= requires systemd >= 250; Ubuntu 22.04 ships 249.
+func (m *Manager) systemdVersion() int {
+	m.systemdOnce.Do(func() {
+		if m.Run == nil {
+			return
+		}
+		out, err := m.Run.Run(context.Background(), "systemctl", "--version")
+		if err == nil {
+			m.systemdVer = parseSystemdVersion(out)
+		}
+	})
+	return m.systemdVer
+}
+
+func parseSystemdVersion(out []byte) int {
+	fields := strings.Fields(string(out))
+	if len(fields) >= 2 && fields[0] == "systemd" {
+		if v, err := strconv.Atoi(fields[1]); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 // confinement is the systemd sandbox for an unprivileged QEMU: no
 // capabilities, a read-only system, only its own directory writable, and
 // only the devices a VM needs.
@@ -874,7 +901,6 @@ func (m *Manager) confinement(user, dir string, groups []string) []string {
 		"--property=ReadWritePaths=" + dir,
 		"--property=ProtectHome=yes",
 		"--property=PrivateTmp=yes",
-		"--property=PrivateIPC=yes",
 		"--property=InaccessiblePaths=/dev/shm",
 		"--property=ProtectKernelTunables=yes",
 		"--property=ProtectKernelModules=yes",
@@ -895,6 +921,9 @@ func (m *Manager) confinement(user, dir string, groups []string) []string {
 		"--property=DeviceAllow=/dev/vhost-net rw",
 		"--property=DeviceAllow=/dev/vfio/vfio rw",
 		"--property=DeviceAllow=/dev/urandom r",
+	}
+	if m.systemdVersion() >= 250 {
+		p = append(p, "--property=PrivateIPC=yes")
 	}
 	for _, g := range groups {
 		p = append(p, "--property=DeviceAllow="+g+" rw")
@@ -1017,6 +1046,10 @@ func (m *Manager) destroyOne(ctx context.Context, id string, runScrub bool) erro
 	m.mu.Unlock()
 	if scrub {
 		m.startScrub(id, gpus)
+	} else if !runScrub && m.Scrub && !r.Ephemeral && r.Started && len(gpus) > 0 {
+		// Revocation/delist skipped the slow scrub: keep the GPUs held on disk so
+		// they are never rented unscrubbed if the host is later re-enabled.
+		m.Hold(gpus)
 	}
 	return nil
 }

@@ -688,3 +688,19 @@ func TestBenchmarkRejectsPartialVRAMCoverage(t *testing.T) {
 		t.Fatalf("gpu = %+v, want MemOK=false with coverage error", b.GPUs)
 	}
 }
+
+func TestBenchmarkModeErrorHoldsUnheldGPUs(t *testing.T) {
+	cp := newFakeCP(t)
+	vms := newFakeVMs()
+	vms.free = []int{0, 1}
+	vms.ephOut = []byte(`{"ok":false,"mode_error":true,"error":"GPU modes could not be reset: gpu 0: ecc Disabled, mig Disabled","gpus":[]}`)
+	a := newAgent(t, cp, vms, filepath.Join(t.TempDir(), "state.json"))
+	cp.queue(52, api.KindBenchmark, map[string]any{})
+	tickUntil(t, a, func() bool { return len(cp.resultsFor(52)) > 0 })
+	if len(vms.cleared) != 0 {
+		t.Fatalf("mode_error benchmark cleared holds: %v", vms.cleared)
+	}
+	if !vms.held[0] || !vms.held[1] {
+		t.Fatalf("mode_error benchmark did not hold unheld GPUs: %v", vms.held)
+	}
+}

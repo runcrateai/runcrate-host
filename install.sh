@@ -560,7 +560,7 @@ check_iommu() {
 install_packages() {
 	step "Installing KVM and QEMU"
 	need=""
-	for p in qemu-system-x86 qemu-utils ovmf genisoimage nftables pciutils iperf3 curl ca-certificates openssl; do
+	for p in qemu-system-x86 qemu-utils ovmf genisoimage nftables conntrack pciutils iperf3 curl ca-certificates openssl; do
 		dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || need="$need $p"
 	done
 	if [ -d /sys/class/infiniband ] && [ -n "$(ls -A /sys/class/infiniband 2>/dev/null)" ]; then
@@ -770,11 +770,13 @@ count_entries() {
 # data_fs_type DIR: lowercase filesystem type of DIR (or its nearest existing ancestor) on GNU df.
 data_fs_type() {
 	p=$1
-	while [ -n "$p" ] && [ "$p" != / ] && [ ! -e "$p" ]; do p=${p%/*}; done
-	[ -n "$p" ] || p=/
-	if df -PT "$p" >/dev/null 2>&1; then
-		df -PT "$p" 2>/dev/null | awk 'NR==2 {print tolower($2)}'
-	fi
+	while [ ! -d "$p" ]; do
+		parent=$(dirname "$p")
+		[ "$parent" != "$p" ] || break
+		p=$parent
+	done
+	out=$(df -PT "$p" 2>/dev/null) || return 0
+	printf '%s\n' "$out" | awk 'NR==2 {print tolower($2)}'
 }
 
 # ssh_weak_settings: lists enabled host SSH password/root-password auth settings (empty when clean or unreadable).
@@ -791,13 +793,13 @@ ssh_weak_settings() {
 	fi
 	set --
 	if [ -d "${SSHD_CONFIG_FILE}.d" ]; then
-		for f in "${SSHD_CONFIG_FILE}.d"/*.conf; do [ -r "$f" ] && set -- "$@" "$f"; done
+		for f in "${SSHD_CONFIG_FILE}.d"/*.conf; do [ -f "$f" ] && [ -r "$f" ] && set -- "$@" "$f"; done
 	fi
-	[ -r "$SSHD_CONFIG_FILE" ] && set -- "$@" "$SSHD_CONFIG_FILE"
+	[ -f "$SSHD_CONFIG_FILE" ] && [ -r "$SSHD_CONFIG_FILE" ] && set -- "$@" "$SSHD_CONFIG_FILE"
 	[ $# -gt 0 ] || return 0
-	# OpenSSH takes the first setting seen across drop-ins then sshd_config (tolower works in mawk, gawk and BSD awk).
-	pa=$(awk '{l=tolower($0); sub(/^[[:space:]]+/,"",l); if (l ~ /^passwordauthentication[[:space:]=]+/) {sub(/^passwordauthentication[[:space:]=]+/,"",l); split(l,a,/[[:space:]]+/); print a[1]; exit}}' "$@" 2>/dev/null || true)
-	pr=$(awk '{l=tolower($0); sub(/^[[:space:]]+/,"",l); if (l ~ /^permitrootlogin[[:space:]=]+/) {sub(/^permitrootlogin[[:space:]=]+/,"",l); split(l,a,/[[:space:]]+/); print a[1]; exit}}' "$@" 2>/dev/null || true)
+	# OpenSSH takes the first setting seen before any Match block across drop-ins then sshd_config (tolower works in mawk, gawk and BSD awk).
+	pa=$(awk 'FNR==1{m=0} {l=tolower($0); sub(/^[[:space:]]+/,"",l); if (l ~ /^match([[:space:]]|$)/) {m=1; next} if (m) next; if (l ~ /^passwordauthentication[[:space:]=]+/) {sub(/^passwordauthentication[[:space:]=]+/,"",l); split(l,a,/[[:space:]]+/); gsub(/^"|"$/,"",a[1]); print a[1]; exit}}' "$@" 2>/dev/null || true)
+	pr=$(awk 'FNR==1{m=0} {l=tolower($0); sub(/^[[:space:]]+/,"",l); if (l ~ /^match([[:space:]]|$)/) {m=1; next} if (m) next; if (l ~ /^permitrootlogin[[:space:]=]+/) {sub(/^permitrootlogin[[:space:]=]+/,"",l); split(l,a,/[[:space:]]+/); gsub(/^"|"$/,"",a[1]); print a[1]; exit}}' "$@" 2>/dev/null || true)
 	[ "$pa" = yes ] && out="${out:+$out, }PasswordAuthentication yes"
 	[ "$pr" = yes ] && out="${out:+$out, }PermitRootLogin yes"
 	printf '%s\n' "$out"

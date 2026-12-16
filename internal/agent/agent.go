@@ -467,6 +467,7 @@ type vmGPU struct {
 type vmBench struct {
 	OK        bool                 `json:"ok"`
 	Error     string               `json:"error"`
+	ModeError bool                 `json:"mode_error"`
 	GPUs      []vmGPU              `json:"gpus"`
 	Topo      string               `json:"topo"`
 	NVLink    string               `json:"nvlink"`
@@ -591,8 +592,8 @@ func (a *Agent) benchmark(ctx context.Context, cmdID int64, p api.Benchmark) (an
 			switch {
 			case g.MemOK && g.MatmulOK && vramCovered:
 				passed = append(passed, idx)
-			case gpuErr == "":
-				// The VM ran and this GPU failed its checks (not a boot or
+			case gpuErr == "" || vb.ModeError:
+				// The VM ran and this GPU failed its checks or mode reset (not a boot or
 				// image problem, which says nothing about the GPU).
 				failed = append(failed, idx)
 			}
