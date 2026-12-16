@@ -327,7 +327,15 @@ case "$(ssh_weak_settings)" in *"PermitRootLogin yes"*) ;; *) fail "PermitRootLo
 # 12. data_fs_type terminates on non-existent relative paths and run_check warns on CoW filesystems (zfs/btrfs).
 _=$(data_fs_type "no-such-rel/sub/dir")
 mkdir -p "$T/cowbin"
-printf '#!/bin/sh\nif [ "$1" = "-PT" ]; then printf "Filesystem Type 1024-blocks Used Available Capacity Mounted on\\n/dev/zvol zfs 100 10 90 10%% /\\n"; exit 0; fi\nexec "%s/bin/df" "$@"\n' "$T" > "$T/cowbin/df"
+cat > "$T/cowbin/df" <<EOF
+#!/bin/sh
+if [ "\$1" = "-PT" ]; then
+	printf '%s\n' 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
+	printf '%s\n' '/dev/zvol zfs 100 10 90 10% /'
+	exit 0
+fi
+exec "$T/bin/df" "\$@"
+EOF
 chmod +x "$T/cowbin/df"
 got_fs=$(PATH="$T/cowbin:$ORIG_PATH" data_fs_type "$M/data")
 [ "$got_fs" = "zfs" ] || fail "data_fs_type with fake zfs df = '$got_fs', want 'zfs'"
