@@ -253,6 +253,15 @@ type NIC struct {
 	LinkUp     bool    `json:"link_up"`
 }
 
+// PCIeLink is one GPU's PCIe link width and generation reported in topology.
+type PCIeLink struct {
+	Index    int `json:"index"`
+	Width    int `json:"width"`
+	MaxWidth int `json:"max_width,omitempty"`
+	Gen      int `json:"gen,omitempty"`
+	MaxGen   int `json:"max_gen,omitempty"`
+}
+
 // Topology is specs.topology: what the capacity desk needs to know about how
 // the GPUs connect inside the node and how the node connects to its site.
 type Topology struct {
@@ -262,9 +271,10 @@ type Topology struct {
 	NVLinkMatrix  string `json:"nvlink_matrix"`
 	// PartialVMOK is false on NVSwitch nodes: the switches and Fabric Manager
 	// go into the VM with every GPU, so the node is only rented whole.
-	PartialVMOK  bool     `json:"partial_vm_ok"`
-	NICs         []NIC    `json:"nics"`
-	PrivateAddrs []string `json:"private_addrs"`
+	PartialVMOK  bool       `json:"partial_vm_ok"`
+	NICs         []NIC      `json:"nics"`
+	PrivateAddrs []string   `json:"private_addrs"`
+	PCIeLinks    []PCIeLink `json:"pcie_links,omitempty"`
 }
 
 // PeerResult is one same-site host-to-host measurement.

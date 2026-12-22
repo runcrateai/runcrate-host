@@ -84,25 +84,60 @@ func normalizeBusID(s string) string {
 
 // host implements agent.Host.
 type host struct {
-	mu         sync.Mutex
-	mgr        *vm.Manager
-	cfg        *config.Config
-	sys        hw.Sys
-	gpus       []hw.GPU
-	nvswitches []string
-	cacheTopo  string
-	subnet     *net.IPNet
-	speed      bench.SpeedTest
+	mu           sync.Mutex
+	mgr          *vm.Manager
+	cfg          *config.Config
+	sys          hw.Sys
+	gpus         []hw.GPU
+	initialWidth map[string]int
+	nvswitches   []string
+	cacheTopo    string
+	subnet       *net.IPNet
+	speed        bench.SpeedTest
 }
 
 func (h *host) HostID() string { return h.cfg.HostID }
 
+// seedInitialLinkWidths captures each GPU's negotiated PCIe lane width at
+// startup so subsequent runtime link drops are detected as degraded.
+func (h *host) seedInitialLinkWidths() {
+	h.mu.Lock()
+	addrs := make([]string, len(h.gpus))
+	for i, g := range h.gpus {
+		addrs[i] = g.Address
+	}
+	h.mu.Unlock()
+	for _, addr := range addrs {
+		h.baselineWidth(addr)
+	}
+}
+
+// baselineWidth returns the widest valid PCIe lane width observed for addr
+// since daemon start, latching any wider valid reading so transient reset
+// readings of 0 never weaken runtime link-drop detection.
+func (h *host) baselineWidth(addr string) int {
+	w := h.sys.LinkWidth(addr)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.initialWidth == nil {
+		h.initialWidth = map[string]int{}
+	}
+	prev := h.initialWidth[addr]
+	if w > prev {
+		h.initialWidth[addr] = w
+		prev = w
+	}
+	return prev
+}
+
 // GPUs reports every registered GPU; one that is gone from the bus is failed.
 func (h *host) GPUs() []api.GPUStatus {
-	present := map[int]hw.GPU{}
+	h.mu.Lock()
+	present := make(map[int]hw.GPU, len(h.gpus))
 	for _, g := range h.gpus {
 		present[g.Index] = g
 	}
+	h.mu.Unlock()
 	idx := make([]int, 0, len(h.cfg.GPUIndex))
 	for _, i := range h.cfg.GPUIndex {
 		idx = append(idx, i)
@@ -118,7 +153,7 @@ func (h *host) GPUs() []api.GPUStatus {
 			health = "ok"
 		case g.Blocker != "":
 		default:
-			health = h.sys.Health(g.Address)
+			health = h.sys.HealthWithBaseline(g.Address, h.baselineWidth(g.Address))
 		}
 		out = append(out, api.GPUStatus{Index: i, Health: health})
 	}
@@ -187,8 +222,11 @@ func (h *host) Load() api.Load {
 }
 
 func (h *host) Topology() api.Topology {
+	h.mu.Lock()
+	gpusSorted := append([]hw.GPU(nil), h.gpus...)
+	h.mu.Unlock()
 	t := api.Topology{
-		GPUsPerNode:   len(h.gpus),
+		GPUsPerNode:   len(gpusSorted),
 		Interconnect:  "unknown",
 		NVSwitchCount: len(h.nvswitches),
 		NVLinkMatrix:  h.cacheTopo,
@@ -208,7 +246,7 @@ func (h *host) Topology() api.Topology {
 				}
 			}
 		}
-	case len(h.gpus) <= 1:
+	case len(gpusSorted) <= 1:
 		t.Interconnect = "pcie"
 	}
 	if t.NICs == nil {
@@ -216,6 +254,19 @@ func (h *host) Topology() api.Topology {
 	}
 	if t.PrivateAddrs == nil {
 		t.PrivateAddrs = []string{}
+	}
+	sort.Slice(gpusSorted, func(i, j int) bool { return gpusSorted[i].Index < gpusSorted[j].Index })
+	for _, g := range gpusSorted {
+		link := h.sys.PCIeLink(g.Address)
+		if link.Width > 0 || link.MaxWidth > 0 || link.Gen > 0 || link.MaxGen > 0 {
+			t.PCIeLinks = append(t.PCIeLinks, api.PCIeLink{
+				Index:    g.Index,
+				Width:    link.Width,
+				MaxWidth: link.MaxWidth,
+				Gen:      link.Gen,
+				MaxGen:   link.MaxGen,
+			})
+		}
 	}
 	return t
 }
