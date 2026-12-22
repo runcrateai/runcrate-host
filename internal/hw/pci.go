@@ -287,9 +287,136 @@ func (ids *PCIIDs) Name(vendor, device string) string {
 // DefaultPCIIDsPaths are where Debian and Ubuntu keep pci.ids.
 var DefaultPCIIDsPaths = []string{"/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids", "/usr/share/pci.ids"}
 
-// Health is the host's view of a passed-through GPU: present, readable and
-// on its expected link. Telemetry needs a driver, so it isn't available here.
+// MinLinkWidth is the narrowest static PCIe link width treated as healthy.
+// Multi-GPU boards commonly split CPU lanes across x8 or x4 slots, whereas
+// x1/x2 risers severely starve host-to-GPU transfers.
+const MinLinkWidth = 4
+
+// MaxLinkWidth is the widest valid PCIe lane width (x32). Higher sysfs values
+// such as 63 (0x3f) or 255 (0xff) indicate a detached or unreadable link.
+const MaxLinkWidth = 32
+
+// PCIeLink describes a PCI device's negotiated and maximum PCIe link from sysfs.
+type PCIeLink struct {
+	Width    int // negotiated lanes from current_link_width (1..32; 0 if unreadable)
+	MaxWidth int // device maximum lanes from max_link_width (1..32; 0 if unreadable)
+	Gen      int // negotiated PCIe generation from current_link_speed (1..6; 0 if unreadable)
+	MaxGen   int // effective slot PCIe generation from max_link_speed capped by upstream bridge (1..6; 0 if unreadable)
+}
+
+func parsePCIeWidth(s string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 1 || n > MaxLinkWidth {
+		return 0
+	}
+	return n
+}
+
+// parsePCIeGen maps Linux sysfs link speed strings (e.g. "8.0 GT/s PCIe",
+// "16 GT/s") to PCIe generations 1..6.
+func parsePCIeGen(speed string) int {
+	f := strings.Fields(speed)
+	if len(f) == 0 {
+		return 0
+	}
+	gts, err := strconv.ParseFloat(f[0], 64)
+	if err != nil || gts <= 0 {
+		return 0
+	}
+	switch {
+	case gts >= 63.0 && gts <= 65.0:
+		return 6
+	case gts >= 31.0 && gts <= 33.0:
+		return 5
+	case gts >= 15.5 && gts <= 16.5:
+		return 4
+	case gts >= 7.5 && gts <= 8.5:
+		return 3
+	case gts >= 4.5 && gts <= 5.5:
+		return 2
+	case gts >= 2.0 && gts <= 3.0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// LinkWidth reads only the device's negotiated PCIe lane width from sysfs
+// (1..MaxLinkWidth, or 0 if unreadable or out of range).
+func (s Sys) LinkWidth(addr string) int {
+	if !ValidPCIAddress(addr) {
+		return 0
+	}
+	return parsePCIeWidth(readTrim(filepath.Join(s.p("sys/bus/pci/devices", addr), "current_link_width")))
+}
+
+// PCIeLink reads the device's PCIe lane width and generation from sysfs.
+// MaxGen is capped by the upstream PCIe bridge's max_link_speed when sysfs
+// resolves inside s.Root to a real PCI hierarchy, so an idle card downclocked
+// to Gen 1 still reports its physical slot generation accurately.
+func (s Sys) PCIeLink(addr string) PCIeLink {
+	if !ValidPCIAddress(addr) {
+		return PCIeLink{}
+	}
+	base := s.p("sys/bus/pci/devices", addr)
+	curGen := parsePCIeGen(readTrim(filepath.Join(base, "current_link_speed")))
+	maxGen := parsePCIeGen(readTrim(filepath.Join(base, "max_link_speed")))
+	if real, err := filepath.EvalSymlinks(base); err == nil {
+		root := s.Root
+		if root == "" {
+			root = "/"
+		}
+		rootReal, rerr := filepath.EvalSymlinks(root)
+		if rerr != nil {
+			rootReal = filepath.Clean(root)
+		}
+		parent := filepath.Dir(real)
+		if rel, err := filepath.Rel(rootReal, parent); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && ValidPCIAddress(filepath.Base(parent)) {
+			if parentGen := parsePCIeGen(readTrim(filepath.Join(parent, "max_link_speed"))); parentGen > 0 {
+				if maxGen == 0 || parentGen < maxGen {
+					maxGen = parentGen
+				}
+			}
+		}
+	}
+	if curGen > maxGen {
+		maxGen = curGen
+	}
+	return PCIeLink{
+		Width:    parsePCIeWidth(readTrim(filepath.Join(base, "current_link_width"))),
+		MaxWidth: parsePCIeWidth(readTrim(filepath.Join(base, "max_link_width"))),
+		Gen:      curGen,
+		MaxGen:   maxGen,
+	}
+}
+
+// EffectiveGen returns the slot's maximum PCIe generation when known, falling
+// back to the current negotiated generation.
+func (l PCIeLink) EffectiveGen() int {
+	if l.MaxGen > 0 {
+		return l.MaxGen
+	}
+	return l.Gen
+}
+
+// Health is the host's view of a passed-through GPU without runtime baseline
+// history: present, readable, free of AER errors, and on at least MinLinkWidth
+// PCIe lanes.
 func (s Sys) Health(addr string) string {
+	return s.HealthWithBaseline(addr, 0)
+}
+
+// HealthWithBaseline checks GPU health and detects runtime PCIe link-width
+// drops below initialWidth (the lane count observed at startup). Static narrow
+// slots with width in [MinLinkWidth, MaxLinkWidth] (x4, x8, x16) are healthy;
+// links narrower than MinLinkWidth (x1/x2 risers or link-down), out-of-range
+// bus readings (> MaxLinkWidth such as 63 or 255), non-fatal AER errors, and
+// runtime link drops (or unreadable link width after a valid baseline) are
+// degraded.
+func (s Sys) HealthWithBaseline(addr string, initialWidth int) string {
+	if !ValidPCIAddress(addr) {
+		return "failed"
+	}
 	base := s.p("sys/bus/pci/devices", addr)
 	v := readTrim(filepath.Join(base, "vendor"))
 	if v == "" || v == "0xffff" {
@@ -302,13 +429,21 @@ func (s Sys) Health(addr string) string {
 	if nonfatal := aerTotal(filepath.Join(base, "aer_dev_nonfatal")); nonfatal > 0 {
 		return "degraded"
 	}
-	cur, max := readTrim(filepath.Join(base, "current_link_width")), readTrim(filepath.Join(base, "max_link_width"))
-	if cur != "" && max != "" && cur != max {
-		if c, err1 := strconv.Atoi(cur); err1 == nil {
-			if m, err2 := strconv.Atoi(max); err2 == nil && c < m {
+	cur := readTrim(filepath.Join(base, "current_link_width"))
+	if cur != "" {
+		c, err := strconv.Atoi(cur)
+		if err == nil {
+			if c < MinLinkWidth || c > MaxLinkWidth {
 				return "degraded"
 			}
+			if initialWidth > 0 && c < initialWidth {
+				return "degraded"
+			}
+		} else if initialWidth > 0 {
+			return "degraded"
 		}
+	} else if initialWidth > 0 {
+		return "degraded"
 	}
 	return "ok"
 }

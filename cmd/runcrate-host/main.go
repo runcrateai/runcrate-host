@@ -476,6 +476,7 @@ func buildRuntime(cfg *config.Config, log *slog.Logger, cred string) (*runtime, 
 		NoPassthrough: devmode.NoPassthrough(),
 	}
 	h := &host{cfg: cfg, sys: hw.Host, gpus: gpus, nvswitches: sw, cacheTopo: cache.Topo, subnet: subnet, speed: bench.DefaultSpeedTest, mgr: mgr}
+	h.seedInitialLinkWidths()
 	return &runtime{cfg: cfg, net: n, meta: meta, mgr: mgr, images: images, host: h, client: client}, nil
 }
 
@@ -634,7 +635,11 @@ func cmdStatus(ctx context.Context, dir string) error {
 	fmt.Println("GPUs:")
 	for _, g := range gpus {
 		d, _ := hw.Host.Device(g.Address)
-		line := fmt.Sprintf("  %d  %s  %-40s driver=%s health=%s", g.Index, g.Address, g.ModelRaw, orDash(d.Driver), hw.Host.Health(g.Address))
+		pcie := formatPCIeLink(hw.Host.PCIeLink(g.Address))
+		if pcie != "" {
+			pcie = " pcie=" + pcie
+		}
+		line := fmt.Sprintf("  %d  %s  %-40s driver=%s%s health=%s", g.Index, g.Address, g.ModelRaw, orDash(d.Driver), pcie, hw.Host.Health(g.Address))
 		if g.Blocker != "" {
 			line += "  BLOCKED: " + g.Blocker
 		}
@@ -666,6 +671,16 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func formatPCIeLink(link hw.PCIeLink) string {
+	if link.Width <= 0 {
+		return ""
+	}
+	if gen := link.EffectiveGen(); gen > 0 {
+		return fmt.Sprintf("Gen%dx%d", gen, link.Width)
+	}
+	return fmt.Sprintf("x%d", link.Width)
 }
 
 // cmdUninstallRuntime stops and wipes every VM, removes the VM network and

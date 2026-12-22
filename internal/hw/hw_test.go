@@ -95,19 +95,124 @@ func TestHealth(t *testing.T) {
 	tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", "16\n")
 	tr.file("sys/bus/pci/devices/0000:41:00.0/max_link_width", "16\n")
 	s := Sys{Root: tr.root}
-	if h := s.Health("0000:41:00.0"); h != "ok" {
-		t.Fatalf("health = %s", h)
+
+	// Static x16, x8 and x4 slots are healthy even when card max_link_width is 16.
+	for _, w := range []string{"16", "8", "4"} {
+		tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", w+"\n")
+		if h := s.Health("0000:41:00.0"); h != "ok" {
+			t.Fatalf("static x%s health = %s, want ok", w, h)
+		}
 	}
+
+	// Links narrower than MinLinkWidth (x1/x2 risers, link-down 0) or invalid high
+	// register readings (63/255) are degraded.
+	for _, w := range []string{"2", "1", "0", "63", "255"} {
+		tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", w+"\n")
+		if h := s.Health("0000:41:00.0"); h != "degraded" {
+			t.Fatalf("narrow/invalid x%s health = %s, want degraded", w, h)
+		}
+	}
+
+	// Runtime link drops below startup baseline are degraded even when still >= x4.
 	tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", "8\n")
-	if h := s.Health("0000:41:00.0"); h != "degraded" {
-		t.Fatalf("narrow link = %s", h)
+	if h := s.HealthWithBaseline("0000:41:00.0", 8); h != "ok" {
+		t.Fatalf("steady x8 with baseline 8 = %s, want ok", h)
 	}
+	if h := s.HealthWithBaseline("0000:41:00.0", 16); h != "degraded" {
+		t.Fatalf("runtime drop x16->x8 = %s, want degraded", h)
+	}
+	tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", "4\n")
+	if h := s.HealthWithBaseline("0000:41:00.0", 8); h != "degraded" {
+		t.Fatalf("runtime drop x8->x4 = %s, want degraded", h)
+	}
+	// Unreadable/non-numeric width after a valid startup baseline is degraded.
+	tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", "Unknown\n")
+	if h := s.HealthWithBaseline("0000:41:00.0", 8); h != "degraded" {
+		t.Fatalf("unreadable width with baseline 8 = %s, want degraded", h)
+	}
+	tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", "\n")
+	if h := s.HealthWithBaseline("0000:41:00.0", 8); h != "degraded" {
+		t.Fatalf("empty width with baseline 8 = %s, want degraded", h)
+	}
+
+	// Non-fatal AER errors remain degraded even on a full x16 link.
+	tr.file("sys/bus/pci/devices/0000:41:00.0/current_link_width", "16\n")
+	tr.file("sys/bus/pci/devices/0000:41:00.0/aer_dev_nonfatal", "Undefined 0\nTOTAL_ERR_NONFATAL 1\n")
+	if h := s.HealthWithBaseline("0000:41:00.0", 16); h != "degraded" {
+		t.Fatalf("nonfatal AER = %s, want degraded", h)
+	}
+
+	// Fatal AER errors and missing/invalid devices are failed.
 	tr.file("sys/bus/pci/devices/0000:41:00.0/aer_dev_fatal", "Undefined 0\nTOTAL_ERR_FATAL 2\n")
 	if h := s.Health("0000:41:00.0"); h != "failed" {
-		t.Fatalf("fatal AER = %s", h)
+		t.Fatalf("fatal AER = %s, want failed", h)
 	}
 	if h := s.Health("0000:99:00.0"); h != "failed" {
-		t.Fatalf("missing device = %s", h)
+		t.Fatalf("missing device = %s, want failed", h)
+	}
+	if h := s.Health("../bad"); h != "failed" {
+		t.Fatalf("invalid address = %s, want failed", h)
+	}
+}
+
+func TestPCIeLinkAndUpstreamCap(t *testing.T) {
+	tr := tree{t, t.TempDir()}
+	// Realistic PCIe hierarchy: Gen 3 upstream root port holding a Gen 4 GPU idle at Gen 1 x8.
+	bridgeDir := "sys/devices/pci0000:00/0000:00:01.0"
+	devDir := bridgeDir + "/0000:01:00.0"
+	tr.file(bridgeDir+"/max_link_speed", "8.0 GT/s PCIe\n")
+	tr.file(devDir+"/vendor", "0x10de\n")
+	tr.file(devDir+"/current_link_width", "8\n")
+	tr.file(devDir+"/max_link_width", "16\n")
+	tr.file(devDir+"/current_link_speed", "2.5 GT/s PCIe\n")
+	tr.file(devDir+"/max_link_speed", "16.0 GT/s PCIe\n")
+	tr.link("sys/bus/pci/devices/0000:01:00.0", "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0")
+
+	s := Sys{Root: tr.root}
+	link := s.PCIeLink("0000:01:00.0")
+	if link.Width != 8 || link.MaxWidth != 16 || link.Gen != 1 || link.MaxGen != 3 || link.EffectiveGen() != 3 {
+		t.Fatalf("PCIeLink = %+v, want width=8 max_width=16 gen=1 max_gen=3", link)
+	}
+
+	// Speed parser handles Gen 1..6, integer GT/s, and unknown values.
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"2.5 GT/s PCIe", 1},
+		{"5.0 GT/s PCIe", 2},
+		{"8.0 GT/s PCIe", 3},
+		{"8 GT/s", 3},
+		{"16.0 GT/s PCIe", 4},
+		{"32.0 GT/s PCIe", 5},
+		{"64.0 GT/s PCIe", 6},
+		{"Unknown", 0},
+		{"", 0},
+	} {
+		if got := parsePCIeGen(tc.raw); got != tc.want {
+			t.Fatalf("parsePCIeGen(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	// Bogus sysfs width values (0 or 255) are ignored by PCIeLink.
+	tr.file(devDir+"/current_link_width", "255\n")
+	if got := s.PCIeLink("0000:01:00.0").Width; got != 0 {
+		t.Fatalf("bogus width 255 -> %d, want 0", got)
+	}
+
+	// A symlink escaping s.Root must not walk up to a parent bridge outside s.Root.
+	outside := tree{t, t.TempDir()}
+	outsideBridge := "0000:00:02.0"
+	outsideDev := outsideBridge + "/0000:02:00.0"
+	outside.file(outsideBridge+"/max_link_speed", "2.5 GT/s PCIe\n")
+	outside.file(outsideDev+"/current_link_width", "8\n")
+	outside.file(outsideDev+"/max_link_width", "16\n")
+	outside.file(outsideDev+"/current_link_speed", "2.5 GT/s PCIe\n")
+	outside.file(outsideDev+"/max_link_speed", "16.0 GT/s PCIe\n")
+	tr.link("sys/bus/pci/devices/0000:02:00.0", filepath.Join(outside.root, outsideDev))
+	escaped := s.PCIeLink("0000:02:00.0")
+	if escaped.MaxGen != 4 {
+		t.Fatalf("symlink escaping s.Root read parent bridge outside root: got %+v, want MaxGen=4", escaped)
 	}
 }
 
