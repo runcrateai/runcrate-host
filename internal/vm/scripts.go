@@ -29,45 +29,106 @@ say "driver: ${drv_err:-ok}"
 `
 
 // gpuModeReset restores persistent card state a previous tenant may have
-// altered (MIG instances & mode, ECC off, compute mode, clock locks) and sets
-// mode_err if any GPU still has ECC disabled or MIG enabled afterwards. Used
-// by both ScrubScript and BenchScript so a benchmark cannot clear a scrub hold
-// on a card whose modes failed to reset.
+// altered (MIG instances & mode, pending/disabled ECC on MIG-capable
+// datacenter GPUs, pending ECC toggles on non-MIG workstation GPUs, compute
+// mode, clock locks) and sets mode_err if any GPU still has MIG enabled, an
+// unresolved pending ECC/MIG transition, or ECC disabled on a MIG-capable
+// datacenter GPU. Non-MIG workstation GPUs (e.g. RTX A4000) ship with GDDR6
+// ECC disabled by default and do not support in-VM nvidia-smi -r resets; we
+// preserve their native ECC mode while cancelling any pending ECC toggle.
+// Used by both ScrubScript and BenchScript so a benchmark cannot clear a scrub
+// hold on a card whose modes failed to reset.
 const gpuModeReset = `
 mode_err=""
 modes() { nvidia-smi --query-gpu=index,ecc.mode.current,ecc.mode.pending,mig.mode.current,mig.mode.pending --format=csv,noheader 2>/dev/null; }
-idxs=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null || true)
-for i in $idxs; do
+mode_lines=$(modes || true)
+saw_gpu=0
+saw_malformed=0
+while IFS= read -r line; do
+  [[ "$line" =~ [^[:space:]] ]] || continue
+  IFS='|' read -r i ec ep mc mp <<< "$(printf '%s\n' "$line" | awk -F',[[:space:]]*' 'NF == 5 {for(k=1;k<=5;k++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $k); printf "%s|%s|%s|%s|%s\n", $1, $2, $3, $4, $5}')"
+  if ! [[ "$i" =~ ^[0-9]+$ ]]; then
+    saw_malformed=$((saw_malformed + 1))
+    continue
+  fi
+  saw_gpu=$((saw_gpu + 1))
   nvidia-smi mig -i "$i" -dci >/dev/null 2>&1 || true
   nvidia-smi mig -i "$i" -dgi >/dev/null 2>&1 || true
   nvidia-smi -i "$i" -mig 0 >/dev/null 2>&1 || true
-  nvidia-smi -i "$i" -e 1 >/dev/null 2>&1 || true
+  case "$mc:$mp" in
+    Enabled:*|Disabled:*|*:Enabled|*:Disabled)
+      nvidia-smi -i "$i" -e 1 >/dev/null 2>&1 || true
+      ;;
+    *)
+      if [ "$ec" = "Enabled" ] && [ "$ep" = "Disabled" ]; then
+        nvidia-smi -i "$i" -e 1 >/dev/null 2>&1 || true
+      elif [ "$ec" = "Disabled" ] && [ "$ep" = "Enabled" ]; then
+        nvidia-smi -i "$i" -e 0 >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
   nvidia-smi -i "$i" -c DEFAULT >/dev/null 2>&1 || true
   nvidia-smi -i "$i" -rgc >/dev/null 2>&1 || true
   nvidia-smi -i "$i" -rmc >/dev/null 2>&1 || true
   nvidia-smi -i "$i" -rac >/dev/null 2>&1 || true
-done
-# Pending ECC or MIG changes take effect on a GPU reset. Stop daemons holding
-# /dev/nvidia* first so nvidia-smi -r succeeds, then restart them.
-need_reset=$(modes | awk -F',[[:space:]]*' '$2 != $3 || $4 != $5 {print $1}')
-if [ -n "$need_reset" ]; then
-  systemctl stop nvidia-fabricmanager.service nvidia-persistenced.service >/dev/null 2>&1 || true
-  for i in $need_reset; do
-    nvidia-smi -r -i "$i" >/dev/null 2>&1 || true
-  done
-  systemctl start nvidia-persistenced.service >/dev/null 2>&1 || true
-  if lspci -nd 10de: 2>/dev/null | grep -q ' 0680:'; then systemctl start nvidia-fabricmanager.service || true; sleep 10; fi
-fi
-bad=$(modes | awk -F',[[:space:]]*' '
-  function ok_ecc(v) { return v == "Enabled" || v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
-  function ok_mig(v) { return v == "Disabled" || v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
-  /^[[:space:]]*$/ { next }
-  { seen++ }
-  !ok_ecc($2) || !ok_mig($4) { printf "gpu %s: ecc %s, mig %s; ", $1, $2, $4 }
-  END { if (seen == 0) printf "no GPUs returned by nvidia-smi; " }
-')
-if [ -n "$bad" ]; then
-  mode_err="GPU modes could not be reset: ${bad%; }"
+done <<< "$mode_lines"
+if [ "$saw_malformed" -ne 0 ]; then
+  mode_err="GPU modes could not be reset: malformed nvidia-smi mode row"
+elif [ "$saw_gpu" -eq 0 ]; then
+  mode_err="GPU modes could not be reset: no GPUs returned by nvidia-smi"
+else
+  # Pending ECC or MIG changes take effect on a GPU reset. Only reset MIG-capable
+  # datacenter GPUs whose pending transition moves strictly toward target
+  # (ECC=Enabled, MIG=Disabled), never non-MIG cards or un-cancelled downgrades.
+  # Stop daemons holding /dev/nvidia* first so nvidia-smi -r succeeds, then restart them.
+  need_reset=$(modes | awk -F',[[:space:]]*' '
+    /^[[:space:]]*$/ { next }
+    NF != 5 { next }
+    { for(k=1;k<=5;k++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $k) }
+    $1 ~ /^[0-9]+$/ && ($4 == "Enabled" || $4 == "Disabled") && ($5 == "Enabled" || $5 == "Disabled") && ($2 != $3 || $4 != $5) && ($2 == $3 || $3 == "Enabled") && ($4 == $5 || $5 == "Disabled") { print $1 }
+  ')
+  if [ -n "$need_reset" ]; then
+    systemctl stop nvidia-fabricmanager.service nvidia-persistenced.service >/dev/null 2>&1 || true
+    while IFS= read -r i; do
+      [ -n "$i" ] || continue
+      nvidia-smi -r -i "$i" >/dev/null 2>&1 || true
+    done <<< "$need_reset"
+    systemctl start nvidia-persistenced.service >/dev/null 2>&1 || true
+    if lspci -nd 10de: 2>/dev/null | grep -q ' 0680:'; then systemctl start nvidia-fabricmanager.service || true; sleep 10; fi
+  fi
+  bad=$(modes | awk -F',[[:space:]]*' '
+    function na(v) { return v == "[N/A]" || v == "N/A" || v == "[Not Supported]" }
+    function mig_capable(v) { return v == "Enabled" || v == "Disabled" }
+    function ok_mig(cur, pend) { return (cur == "Disabled" && pend == "Disabled") || (na(cur) && na(pend)) }
+    function ok_ecc_dc(cur, pend) { return (cur == "Enabled" && pend == "Enabled") || (na(cur) && na(pend)) }
+    function ok_ecc_nonmig(cur, pend) { return (na(cur) && na(pend)) || ((cur == "Enabled" || cur == "Disabled") && cur == pend) }
+    /^[[:space:]]*$/ { next }
+    {
+      seen++
+      if (NF != 5) {
+        printf "malformed nvidia-smi mode row; "
+        next
+      }
+      for(k=1;k<=5;k++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $k)
+      if ($1 !~ /^[0-9]+$/) {
+        printf "malformed nvidia-smi mode row; "
+        next
+      }
+      ecc_ok = (mig_capable($4) || mig_capable($5)) ? ok_ecc_dc($2, $3) : ok_ecc_nonmig($2, $3)
+      mig_ok = ok_mig($4, $5)
+      if (!ecc_ok || !mig_ok) {
+        if ($2 != $3 || $4 != $5) {
+          printf "gpu %s: ecc %s (pending %s), mig %s (pending %s); ", $1, $2, $3, $4, $5
+        } else {
+          printf "gpu %s: ecc %s, mig %s; ", $1, $2, $4
+        }
+      }
+    }
+    END { if (seen == 0) printf "no GPUs returned by nvidia-smi; " }
+  ')
+  if [ -n "$bad" ]; then
+    mode_err="GPU modes could not be reset: ${bad%; }"
+  fi
 fi
 `
 
