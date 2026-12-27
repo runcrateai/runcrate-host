@@ -789,26 +789,44 @@ func TestScriptsResetMIGAndCheckModes(t *testing.T) {
 		}
 	}
 	// Execute gpuModeReset under real bash with stubbed nvidia-smi/systemctl/lspci.
-	runReset := func(t *testing.T, beforeModes, afterModes string) (string, []string) {
+	// Fixture files preserve real newlines so multi-GPU outputs test end-to-end, and
+	// single-character CWD files (N, A, S, t) catch any accidental [N/A]/[Not Supported] globbing.
+	runReset := func(t *testing.T, beforeModes, afterModes string, onChange ...string) (string, []string) {
 		t.Helper()
 		dir := t.TempDir()
 		bin := filepath.Join(dir, "bin")
 		_ = os.MkdirAll(bin, 0o755)
+		for _, ch := range []string{"N", "A", "S", "t"} {
+			_ = os.WriteFile(filepath.Join(dir, ch), nil, 0o644)
+		}
 		logPath := filepath.Join(dir, "calls.log")
 		resetFlag := filepath.Join(dir, "reset-done")
+		changeFlag := filepath.Join(dir, "mode-changed")
+		beforeFile := filepath.Join(dir, "before.txt")
+		afterFile := filepath.Join(dir, "after.txt")
+		changeFile := filepath.Join(dir, "change.txt")
+		_ = os.WriteFile(beforeFile, []byte(beforeModes), 0o644)
+		_ = os.WriteFile(afterFile, []byte(afterModes), 0o644)
+		if len(onChange) > 0 && onChange[0] != "" {
+			_ = os.WriteFile(changeFile, []byte(onChange[0]), 0o644)
+		}
 		_ = os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(fmt.Sprintf(`#!/bin/bash
 echo "nvidia-smi $*" >> %q
-if [ "$1" = "--query-gpu=index" ]; then printf "0\n"; exit 0; fi
 if [ "$1" = "--query-gpu=index,ecc.mode.current,ecc.mode.pending,mig.mode.current,mig.mode.pending" ]; then
-  if [ -f %q ]; then printf '%%s\n' %q; else printf '%%s\n' %q; fi
+  if [ -f %q ]; then cat %q
+  elif [ -f %q ] && [ -f %q ]; then cat %q
+  else cat %q; fi
+  printf '\n'
   exit 0
 fi
+if [ "$1" = "-i" ] && { [ "$3" = "-e" ] || [ "$3" = "-mig" ]; }; then touch %q; fi
 if [ "$1" = "-r" ]; then touch %q; fi
 exit 0
-`, logPath, resetFlag, afterModes, beforeModes, resetFlag)), 0o755)
+`, logPath, resetFlag, afterFile, changeFlag, changeFile, changeFile, beforeFile, changeFlag, resetFlag)), 0o755)
 		_ = os.WriteFile(filepath.Join(bin, "systemctl"), []byte(fmt.Sprintf("#!/bin/bash\necho \"systemctl $*\" >> %q\n", logPath)), 0o755)
 		_ = os.WriteFile(filepath.Join(bin, "lspci"), []byte("#!/bin/bash\nexit 1\n"), 0o755)
 		cmd := exec.Command("bash", "-c", "set -u\n"+gpuModeReset+"\nprintf '%s' \"$mode_err\"")
+		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -818,27 +836,207 @@ exit 0
 		return string(out), strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
 	}
 
-	// Non-ECC / non-MIG workstation card reporting [Not Supported] / N/A must pass without reset.
+	assertNoReset := func(t *testing.T, label string, calls []string) {
+		t.Helper()
+		for _, c := range calls {
+			if strings.HasPrefix(c, "nvidia-smi -r") || strings.HasPrefix(c, "systemctl stop") {
+				t.Fatalf("%s must not invoke %q (calls=%v)", label, c, calls)
+			}
+		}
+	}
+
+	// Run sequential per-call modes() outputs (Call 1, Call 2, Call 3, ...).
+	runSeq := func(t *testing.T, seq ...string) (string, []string) {
+		t.Helper()
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "bin")
+		_ = os.MkdirAll(bin, 0o755)
+		for _, ch := range []string{"N", "A", "S", "t"} {
+			_ = os.WriteFile(filepath.Join(dir, ch), nil, 0o644)
+		}
+		logPath := filepath.Join(dir, "calls.log")
+		cntPath := filepath.Join(dir, "count")
+		for idx, s := range seq {
+			_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("seq-%d.txt", idx+1)), []byte(s), 0o644)
+		}
+		_ = os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(fmt.Sprintf(`#!/bin/bash
+echo "nvidia-smi $*" >> %q
+if [ "$1" = "--query-gpu=index,ecc.mode.current,ecc.mode.pending,mig.mode.current,mig.mode.pending" ]; then
+  n=$(cat %q 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > %q
+  f=%q/seq-"$n".txt
+  if [ ! -f "$f" ]; then f=%q/seq-%d.txt; fi
+  cat "$f"
+  printf '\n'
+  exit 0
+fi
+exit 0
+`, logPath, cntPath, cntPath, dir, dir, len(seq))), 0o755)
+		_ = os.WriteFile(filepath.Join(bin, "systemctl"), []byte(fmt.Sprintf("#!/bin/bash\necho \"systemctl $*\" >> %q\n", logPath)), 0o755)
+		_ = os.WriteFile(filepath.Join(bin, "lspci"), []byte("#!/bin/bash\nexit 1\n"), 0o755)
+		cmd := exec.Command("bash", "-c", "set -u\n"+gpuModeReset+"\nprintf '%s' \"$mode_err\"")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("runSeq exited with error: %v (%s)", err, out)
+		}
+		callsBytes, _ := os.ReadFile(logPath)
+		return string(out), strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+	}
+
+	// Non-ECC / non-MIG consumer card reporting [Not Supported] / N/A must pass without reset or -e.
 	errMsg, calls := runReset(t, "0, N/A, N/A, [Not Supported], [Not Supported]", "0, N/A, N/A, [Not Supported], [Not Supported]")
 	if errMsg != "" {
 		t.Fatalf("non-ECC/non-MIG card failed mode_err=%q calls=%v", errMsg, calls)
 	}
+	assertNoReset(t, "non-ECC/non-MIG card", calls)
 	for _, c := range calls {
-		if strings.HasPrefix(c, "nvidia-smi -r") || strings.HasPrefix(c, "systemctl stop") {
-			t.Fatalf("non-ECC/non-MIG card unexpectedly triggered reset/daemon stop: %q (calls=%v)", c, calls)
+		if strings.Contains(c, " -e ") {
+			t.Fatalf("non-ECC/non-MIG card unexpectedly ran %q (calls=%v)", c, calls)
 		}
 	}
-	// Empty nvidia-smi mode query output must fail closed rather than silently passing.
-	if emptyErr, _ := runReset(t, "", ""); !strings.Contains(emptyErr, "no GPUs returned by nvidia-smi") {
-		t.Fatalf("empty modes output should fail closed, got mode_err=%q", emptyErr)
-	}
-	// Pending ECC change must stop daemons BEFORE nvidia-smi -r and restart nvidia-persistenced after.
-	errMsg, calls = runReset(t, "0, Disabled, Enabled, Disabled, Disabled", "0, Enabled, Enabled, Disabled, Disabled")
+	// Non-MIG workstation card (e.g. RTX A4000) shipping with GDDR6 ECC Disabled must pass without forcing -e 1 or reset.
+	errMsg, calls = runReset(t, "0, Disabled, Disabled, [N/A], [N/A]", "0, Disabled, Disabled, [N/A], [N/A]")
 	if errMsg != "" {
-		t.Fatalf("pending ECC reset failed mode_err=%q calls=%v", errMsg, calls)
+		t.Fatalf("workstation RTX A4000 (ecc Disabled, mig [N/A]) failed mode_err=%q calls=%v", errMsg, calls)
 	}
-	stopIdx, resetIdx, startIdx := -1, -1, -1
+	assertNoReset(t, "workstation RTX A4000", calls)
+	for _, c := range calls {
+		if strings.Contains(c, " -e ") {
+			t.Fatalf("workstation card unexpectedly ran %q (calls=%v)", c, calls)
+		}
+	}
+	// Multi-GPU workstation node: GPU 0 has pending ECC Enabled while GPU 1 is clean Disabled/Disabled.
+	// Must clear pending via -e 0 ONLY on GPU 0, skip -e on GPU 1, never call -r, and pass.
+	errMsg, calls = runReset(
+		t,
+		"0, Disabled, Enabled, [N/A], [N/A]\n1, Disabled, Disabled, [N/A], [N/A]",
+		"0, Disabled, Disabled, [N/A], [N/A]\n1, Disabled, Disabled, [N/A], [N/A]",
+		"0, Disabled, Disabled, [N/A], [N/A]\n1, Disabled, Disabled, [N/A], [N/A]",
+	)
+	if errMsg != "" {
+		t.Fatalf("multi-GPU workstation pending ECC clear failed mode_err=%q calls=%v", errMsg, calls)
+	}
+	assertNoReset(t, "multi-GPU workstation pending ECC clear", calls)
+	sawGpu0Ecc0 := false
+	for _, c := range calls {
+		if c == "nvidia-smi -i 0 -e 0" {
+			sawGpu0Ecc0 = true
+		}
+		if c == "nvidia-smi -i 0 -e 1" || strings.HasPrefix(c, "nvidia-smi -i 1 -e ") {
+			t.Fatalf("multi-GPU workstation clear unexpectedly ran %q (calls=%v)", c, calls)
+		}
+	}
+	if !sawGpu0Ecc0 {
+		t.Fatalf("expected nvidia-smi -i 0 -e 0 to clear pending ECC enable on GPU 0, calls=%v", calls)
+	}
+	// Non-MIG card with ECC Enabled and tenant-scheduled pending Disabled must revert via -e 1 without reset or -e 0.
+	errMsg, calls = runReset(t, "0, Enabled, Disabled, [N/A], [N/A]", "0, Enabled, Enabled, [N/A], [N/A]", "0, Enabled, Enabled, [N/A], [N/A]")
+	if errMsg != "" {
+		t.Fatalf("non-MIG ECC-enabled pending-disable revert failed mode_err=%q calls=%v", errMsg, calls)
+	}
+	assertNoReset(t, "non-MIG ECC-enabled pending-disable revert", calls)
+	sawEcc1 := false
+	for _, c := range calls {
+		if c == "nvidia-smi -i 0 -e 1" {
+			sawEcc1 = true
+		}
+		if c == "nvidia-smi -i 0 -e 0" {
+			t.Fatalf("non-MIG ECC-enabled pending-disable revert unexpectedly ran %q (calls=%v)", c, calls)
+		}
+	}
+	if !sawEcc1 {
+		t.Fatalf("expected nvidia-smi -i 0 -e 1 to revert pending ECC disable, calls=%v", calls)
+	}
+	// Fail-closed regression: if -e 1 fails on a non-MIG ECC-enabled card with pending Disabled,
+	// gpuModeReset MUST NOT invoke nvidia-smi -r (which would commit ECC Disabled and silently pass).
+	errMsg, calls = runReset(
+		t,
+		"0, Enabled, Disabled, [N/A], [N/A]",
+		"0, Disabled, Disabled, [N/A], [N/A]", // what -r would produce if mistakenly called
+	)
+	if !strings.Contains(errMsg, "gpu 0: ecc Enabled (pending Disabled), mig [N/A] (pending [N/A])") {
+		t.Fatalf("non-MIG failed -e 1 cancel must fail closed, got mode_err=%q (calls=%v)", errMsg, calls)
+	}
+	assertNoReset(t, "non-MIG failed -e 1 cancel", calls)
+	// Empty nvidia-smi mode query output must fail closed rather than silently passing.
+	if emptyErr, emptyCalls := runReset(t, "", ""); !strings.Contains(emptyErr, "no GPUs returned by nvidia-smi") {
+		t.Fatalf("empty modes output should fail closed, got mode_err=%q", emptyErr)
+	} else {
+		assertNoReset(t, "empty modes output", emptyCalls)
+	}
+	// Transient empty Call 1 modes() must fail closed immediately without running nvidia-smi -r.
+	if errMsg, calls = runSeq(t, "", "0, Enabled, Disabled, [N/A], [N/A]"); !strings.Contains(errMsg, "no GPUs returned by nvidia-smi") {
+		t.Fatalf("transient empty call 1 should fail closed, got mode_err=%q", errMsg)
+	} else {
+		assertNoReset(t, "transient empty call 1", calls)
+	}
+	// Malformed/truncated rows in Call 1 (standalone or mixed with valid rows) and Call 3 must fail closed without -r.
+	for _, tc := range []struct {
+		name string
+		seq  []string
+	}{
+		{"truncated Call 1 row", []string{"0, Enabled"}},
+		{"mixed valid + truncated Call 1", []string{"0, Enabled, Enabled, Disabled, Disabled\n1, Enabled"}},
+		{"non-numeric index Call 1", []string{"gpu0, Enabled, Enabled, Disabled, Disabled"}},
+		{"truncated Call 3 row", []string{"0, Enabled, Enabled, Disabled, Disabled", "0, Enabled, Enabled, Disabled, Disabled", "0, Enabled"}},
+		{"non-numeric index Call 3", []string{"0, Enabled, Enabled, Disabled, Disabled", "0, Enabled, Enabled, Disabled, Disabled", "*, a, b, c, d"}},
+	} {
+		gotErr, gotCalls := runSeq(t, tc.seq...)
+		if !strings.Contains(gotErr, "malformed nvidia-smi mode row") {
+			t.Fatalf("%s should fail closed as malformed, got mode_err=%q (calls=%v)", tc.name, gotErr, gotCalls)
+		}
+		assertNoReset(t, tc.name, gotCalls)
+	}
+	// Multi-GPU MIG-capable datacenter node: GPU 0 starts Disabled/Disabled (requires -e 1 then daemon stop -> -r -> daemon start);
+	// GPU 1 is already Enabled/Enabled (must not be reset).
+	errMsg, calls = runReset(
+		t,
+		"0, Disabled, Disabled, Disabled, Disabled\n1, Enabled, Enabled, Disabled, Disabled",
+		"0, Enabled, Enabled, Disabled, Disabled\n1, Enabled, Enabled, Disabled, Disabled",
+		"0, Disabled, Enabled, Disabled, Disabled\n1, Enabled, Enabled, Disabled, Disabled",
+	)
+	if errMsg != "" {
+		t.Fatalf("multi-GPU DC ECC re-enable + reset failed mode_err=%q calls=%v", errMsg, calls)
+	}
+	ecc1Idx, stopIdx, resetIdx, startIdx := -1, -1, -1, -1
 	for i, c := range calls {
+		if c == "nvidia-smi -i 0 -e 1" && ecc1Idx < 0 {
+			ecc1Idx = i
+		}
+		if strings.HasPrefix(c, "systemctl stop nvidia-fabricmanager.service nvidia-persistenced.service") && stopIdx < 0 {
+			stopIdx = i
+		}
+		if c == "nvidia-smi -r -i 0" && resetIdx < 0 {
+			resetIdx = i
+		}
+		if c == "nvidia-smi -r -i 1" {
+			t.Fatalf("healthy DC GPU 1 should not be reset, calls=%v", calls)
+		}
+		if c == "systemctl start nvidia-persistenced.service" && startIdx < 0 {
+			startIdx = i
+		}
+	}
+	if ecc1Idx < 0 || stopIdx < 0 || resetIdx < 0 || startIdx < 0 || !(ecc1Idx < stopIdx && stopIdx < resetIdx && resetIdx < startIdx) {
+		t.Fatalf("expected -i 0 -e 1 < daemon stop < nvidia-smi -r -i 0 < daemon start, got calls=%v", calls)
+	}
+	// DC MIG-disable flow: Enabled/Enabled -> -mig 0 -> Enabled/Disabled -> daemon stop -> -r -> daemon start -> Disabled/Disabled.
+	errMsg, calls = runReset(
+		t,
+		"0, Enabled, Enabled, Enabled, Enabled",
+		"0, Enabled, Enabled, Disabled, Disabled",
+		"0, Enabled, Enabled, Enabled, Disabled",
+	)
+	if errMsg != "" {
+		t.Fatalf("DC MIG-disable reset failed mode_err=%q calls=%v", errMsg, calls)
+	}
+	mig0Idx, stopIdx, resetIdx, startIdx := -1, -1, -1, -1
+	for i, c := range calls {
+		if c == "nvidia-smi -i 0 -mig 0" && mig0Idx < 0 {
+			mig0Idx = i
+		}
 		if strings.HasPrefix(c, "systemctl stop nvidia-fabricmanager.service nvidia-persistenced.service") && stopIdx < 0 {
 			stopIdx = i
 		}
@@ -849,12 +1047,46 @@ exit 0
 			startIdx = i
 		}
 	}
-	if stopIdx < 0 || resetIdx < 0 || startIdx < 0 || !(stopIdx < resetIdx && resetIdx < startIdx) {
-		t.Fatalf("expected daemon stop < nvidia-smi -r < daemon start, got calls=%v", calls)
+	if mig0Idx < 0 || stopIdx < 0 || resetIdx < 0 || startIdx < 0 || !(mig0Idx < stopIdx && stopIdx < resetIdx && resetIdx < startIdx) {
+		t.Fatalf("expected -i 0 -mig 0 < daemon stop < nvidia-smi -r -i 0 < daemon start, got calls=%v", calls)
 	}
-	// Stuck ECC disabled after reset must report mode_err without glob-expanding brackets.
-	stuckErr, _ := runReset(t, "0, Disabled, Enabled, [Not Supported], [Not Supported]", "0, Disabled, Enabled, [Not Supported], [Not Supported]")
-	if !strings.Contains(stuckErr, "gpu 0: ecc Disabled, mig [Not Supported]") {
-		t.Fatalf("unexpected stuck mode_err=%q", stuckErr)
+	// Stuck pending ECC transition on non-MIG card must fail closed WITHOUT invoking -r or glob-expanding brackets.
+	stuckErr, stuckCalls := runReset(t, "0, Disabled, Enabled, [Not Supported], [Not Supported]", "0, Disabled, Enabled, [Not Supported], [Not Supported]")
+	if !strings.Contains(stuckErr, "gpu 0: ecc Disabled (pending Enabled), mig [Not Supported] (pending [Not Supported])") {
+		t.Fatalf("unexpected stuck non-MIG mode_err=%q", stuckErr)
+	}
+	assertNoReset(t, "stuck non-MIG pending ECC", stuckCalls)
+	// Stuck ECC Disabled on MIG-capable datacenter GPU (e.g. A100/H100) must attempt -e 1 and fail closed without -r.
+	stuckDC, dcCalls := runReset(t, "0, Disabled, Disabled, Disabled, Disabled", "0, Disabled, Disabled, Disabled, Disabled")
+	if !strings.Contains(stuckDC, "gpu 0: ecc Disabled, mig Disabled") {
+		t.Fatalf("expected stuck datacenter ECC disabled to fail closed, got %q", stuckDC)
+	}
+	assertNoReset(t, "stuck DC ECC disabled", dcCalls)
+	sawDCEcc1 := false
+	for _, c := range dcCalls {
+		if c == "nvidia-smi -i 0 -e 1" {
+			sawDCEcc1 = true
+		}
+	}
+	if !sawDCEcc1 {
+		t.Fatalf("expected DC card to attempt nvidia-smi -i 0 -e 1, calls=%v", dcCalls)
+	}
+	// Stuck MIG Enabled, un-cancelled DC downgrades, and mismatched [N/A]/Disabled MIG rows must all fail closed WITHOUT -r.
+	for _, tc := range []struct {
+		name string
+		row  string
+	}{
+		{"stuck MIG Enabled", "0, Enabled, Enabled, Enabled, Enabled"},
+		{"DC failed -mig 0 cancel (pending MIG Enabled)", "0, Enabled, Enabled, Disabled, Enabled"},
+		{"DC failed -e 1 cancel (pending ECC Disabled)", "0, Enabled, Disabled, Disabled, Disabled"},
+		{"mismatched MIG N/A -> Disabled", "0, Disabled, Disabled, [N/A], Disabled"},
+		{"mismatched MIG Disabled -> N/A", "0, Enabled, Enabled, Disabled, [N/A]"},
+		{"mismatched MIG N/A -> Enabled", "0, Disabled, Disabled, [N/A], Enabled"},
+	} {
+		gotErr, gotCalls := runReset(t, tc.row, tc.row)
+		if !strings.Contains(gotErr, "gpu 0:") {
+			t.Fatalf("%s should fail closed, got mode_err=%q", tc.name, gotErr)
+		}
+		assertNoReset(t, tc.name, gotCalls)
 	}
 }
