@@ -43,10 +43,13 @@ type Network struct {
 	ProcRoot string
 	// Connected lists the host's own IPv4 networks; nil reads the host.
 	Connected func() []string
+	// Interfaces lists host network interface names; nil reads net.Interfaces().
+	Interfaces func() []string
 
-	mu      sync.Mutex
-	applied string // sha256 of `nft list table` right after our last apply
-	partner []string
+	mu        sync.Mutex
+	applied   string // sha256 of `nft list table` right after our last apply
+	partner   []string
+	dropOther bool // whether the last applied ruleset included the trailing non-rc-* forward drop
 }
 
 // Slot addresses: host side .1, guest .2 of the slot's /30.
@@ -83,6 +86,10 @@ var bogons = []string{
 // own connected networks, its gateway and configured extras). It only ever
 // matches our rc-* interfaces, except for the optional forwarding guard.
 func (n *Network) Ruleset(partner []string) string {
+	return n.ruleset(partner, n.ForwardWasOff)
+}
+
+func (n *Network) ruleset(partner []string, dropOther bool) string {
 	var b strings.Builder
 	b.WriteString("table inet runcrate_host\ndelete table inet runcrate_host\n")
 	b.WriteString("table inet runcrate_host {\n")
@@ -120,9 +127,10 @@ func (n *Network) Ruleset(partner []string) string {
 		oifname "rc-*" ct state established,related ct direction reply accept
 		oifname "rc-*" drop
 `, MetadataIP, MetadataPort, n.Subnet)
-	if n.ForwardWasOff {
-		// Forwarding was off before we turned it on for our VMs: keep the
-		// host from routing anything else.
+	if dropOther {
+		// Forwarding was off before we turned it on for our VMs and no other
+		// container/VM/firewall forwarding stack is active on this host: keep
+		// the host from routing anything else.
 		b.WriteString("\t\tdrop\n")
 	}
 	fmt.Fprintf(&b, `	}
@@ -207,8 +215,9 @@ func (n *Network) Setup(ctx context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.dropLANProbe(ctx) // left by an agent that died mid-benchmark
-	if err := n.apply(ctx); err != nil {
-		if n.ForwardWasOff {
+	dropOther := n.shouldDropNonRuncrateForward(ctx)
+	if err := n.applyWith(ctx, n.partnerNets(), dropOther); err != nil {
+		if dropOther {
 			_ = n.sysctl("net.ipv4.ip_forward", "0")
 		}
 		return err
@@ -220,15 +229,18 @@ func (n *Network) Setup(ctx context.Context) error {
 }
 
 func (n *Network) apply(ctx context.Context) error {
-	partner := n.partnerNets()
-	if _, err := n.Run.RunInput(ctx, []byte(n.Ruleset(partner)), "nft", "-f", "-"); err != nil {
+	return n.applyWith(ctx, n.partnerNets(), n.shouldDropNonRuncrateForward(ctx))
+}
+
+func (n *Network) applyWith(ctx context.Context, partner []string, dropOther bool) error {
+	if _, err := n.Run.RunInput(ctx, []byte(n.ruleset(partner, dropOther)), "nft", "-f", "-"); err != nil {
 		return fmt.Errorf("firewall: %w", err)
 	}
 	out, err := n.Run.Run(ctx, "nft", "list", "table", "inet", "runcrate_host")
 	if err != nil {
 		return fmt.Errorf("firewall: %w", err)
 	}
-	n.applied, n.partner = digest(out), partner
+	n.applied, n.partner, n.dropOther = digest(out), partner, dropOther
 	n.allowThroughIptables(ctx)
 	n.allowThroughForeignNft(ctx)
 	return nil
@@ -237,22 +249,24 @@ func (n *Network) apply(ctx context.Context) error {
 func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
 // Reconcile re-applies the firewall when someone flushed or changed it (a
-// partner's `systemctl restart nftables` runs `flush ruleset`) or when the
-// host's networks changed. If it can't, every VM is cut off the network
-// until it can. Call it on every FirewallChanges signal and every few
-// seconds.
+// partner's `systemctl restart nftables` runs `flush ruleset`), when the
+// host's networks changed, or when another forwarding stack (such as Docker)
+// starts or stops on a host that originally had ip_forward off. If it can't,
+// every VM is cut off the network until it can. Call it on every
+// FirewallChanges signal and every few seconds.
 func (n *Network) Reconcile(ctx context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	out, err := n.Run.Run(ctx, "nft", "list", "table", "inet", "runcrate_host")
 	tableChanged := err != nil || digest(out) != n.applied
 	partner := n.partnerNets()
-	if !tableChanged && strings.Join(partner, ",") == strings.Join(n.partner, ",") {
+	dropOther := n.shouldDropNonRuncrateForward(ctx)
+	if !tableChanged && dropOther == n.dropOther && strings.Join(partner, ",") == strings.Join(n.partner, ",") {
 		n.allowThroughIptables(ctx)
 		n.allowThroughForeignNft(ctx)
 		return nil
 	}
-	if err := n.apply(ctx); err != nil {
+	if err := n.applyWith(ctx, partner, dropOther); err != nil {
 		n.cutVMs(ctx)
 		return fmt.Errorf("firewall missing and can't be restored, VMs cut off: %w", err)
 	}
@@ -438,7 +452,7 @@ func (n *Network) Teardown(ctx context.Context) {
 	for _, t := range n.taps() {
 		n.DelTap(ctx, t)
 	}
-	if n.ForwardWasOff {
+	if n.shouldDropNonRuncrateForward(ctx) {
 		_ = n.sysctl("net.ipv4.ip_forward", "0")
 	}
 	_, _ = n.Run.Run(ctx, "nft", "delete", "table", "inet", "runcrate_host")
@@ -452,6 +466,274 @@ func (n *Network) Teardown(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// shouldDropNonRuncrateForward reports whether runcrate_host's forward chain
+// should append a trailing drop for non-rc-* traffic (and whether Teardown may
+// disable net.ipv4.ip_forward). Even when ip_forward was off at initial
+// registration, installing Docker, container runtimes, hypervisors, VPN
+// routers, or another host firewall afterward must not have its forwarded
+// traffic silently dropped by runcrate_host's priority filter - 10 chain.
+func (n *Network) shouldDropNonRuncrateForward(ctx context.Context) bool {
+	if !n.ForwardWasOff {
+		return false
+	}
+	return !n.hostForwardsOtherTraffic(ctx)
+}
+
+func (n *Network) hostForwardsOtherTraffic(ctx context.Context) bool {
+	if hasOtherForwardingInterface(n.hostInterfaceNames()) {
+		return true
+	}
+	if n.Run != nil {
+		if out, err := n.Run.Run(ctx, "iptables", "-S", "FORWARD"); err == nil && hasForeignIptablesForward(out) {
+			return true
+		}
+		if out, err := n.Run.Run(ctx, "iptables", "-t", "nat", "-S", "POSTROUTING"); err == nil && hasForeignIptablesPostrouting(out) {
+			return true
+		}
+		if listing, err := n.Run.Run(ctx, "nft", "-j", "list", "chains"); err == nil && n.hasForeignNftForwarding(ctx, listing) {
+			return true
+		}
+	}
+	if n.ProcRoot != "" && sysctlForwardEnabled(n.ProcRoot) {
+		return true
+	}
+	return false
+}
+
+func (n *Network) hostInterfaceNames() []string {
+	if n.Interfaces != nil {
+		return n.Interfaces()
+	}
+	ifs, _ := net.Interfaces()
+	out := make([]string, 0, len(ifs))
+	for _, i := range ifs {
+		out = append(out, i.Name)
+	}
+	return out
+}
+
+// otherForwardingPrefixes names container, hypervisor, and VPN tunnel
+// interfaces whose forwarded traffic relies on host IPv4 forwarding.
+var otherForwardingPrefixes = []string{
+	"docker", "br-", "podman", "cni", "flannel", "cali", "cilium",
+	"nerdctl", "virbr", "lxcbr", "lxdbr", "incusbr", "vmbr", "veth",
+	"tailscale", "wg",
+}
+
+var otherForwardingExact = map[string]bool{
+	"kube-bridge": true,
+	"weave":       true,
+}
+
+func hasOtherForwardingInterface(names []string) bool {
+	for _, raw := range names {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" || name == "lo" || strings.HasPrefix(name, "rc-") {
+			continue
+		}
+		if otherForwardingExact[name] {
+			return true
+		}
+		for _, p := range otherForwardingPrefixes {
+			if strings.HasPrefix(name, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasForeignIptablesForward reports whether `iptables -S FORWARD` shows a
+// non-ACCEPT default policy (Docker, ufw, partner firewall) or any rule other
+// than runcrate-host's own narrow rc-+ accepts.
+func hasForeignIptablesForward(out []byte) bool {
+	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line == "-P FORWARD ACCEPT" {
+			continue
+		}
+		if strings.HasPrefix(line, "-P FORWARD ") {
+			return true
+		}
+		if strings.HasPrefix(line, "-A FORWARD ") {
+			if !isRuncrateIptablesForwardRule(strings.Fields(line)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isRuncrateIptablesForwardRule(fields []string) bool {
+	// Match our exact allowThroughIptables FORWARD rules:
+	//   -A FORWARD -i rc-+ -j ACCEPT
+	//   -A FORWARD -o rc-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+	if len(fields) == 6 &&
+		fields[0] == "-A" && fields[1] == "FORWARD" &&
+		fields[2] == "-i" && fields[3] == "rc-+" &&
+		fields[4] == "-j" && fields[5] == "ACCEPT" {
+		return true
+	}
+	if len(fields) == 10 &&
+		fields[0] == "-A" && fields[1] == "FORWARD" &&
+		fields[2] == "-o" && fields[3] == "rc-+" &&
+		fields[4] == "-m" && fields[5] == "conntrack" &&
+		fields[6] == "--ctstate" && (fields[7] == "RELATED,ESTABLISHED" || fields[7] == "ESTABLISHED,RELATED") &&
+		fields[8] == "-j" && fields[9] == "ACCEPT" {
+		return true
+	}
+	return false
+}
+
+// hasForeignIptablesPostrouting reports whether `iptables -t nat -S POSTROUTING`
+// holds any NAT rule (runcrate-host does its own masquerading in nftables, so
+// any rule here belongs to Docker, libvirt, or another NAT stack).
+func hasForeignIptablesPostrouting(out []byte) bool {
+	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "-A POSTROUTING ") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasForeignNftForwarding reports whether another IPv4-affecting nftables
+// table (ip or inet) actively controls forwarding or NAT postrouting:
+//   - a foreign forward chain with a non-accept policy (e.g. policy drop), or
+//   - a foreign forward chain (other than iptables-nft's ip filter FORWARD,
+//     already inspected via iptables -S FORWARD) that contains at least one
+//     non-runcrate rule, or
+//   - a foreign postrouting chain (other than iptables-nft's ip nat
+//     POSTROUTING, already inspected via iptables -t nat -S POSTROUTING) that
+//     contains at least one non-runcrate rule.
+//
+// Ignores ip6/bridge/arp/netdev chains and empty default-accept forward chains
+// such as Debian/Ubuntu's stock /etc/nftables.conf.
+func (n *Network) hasForeignNftForwarding(ctx context.Context, listing []byte) bool {
+	for _, o := range parseNft(listing) {
+		c := o.Chain
+		if c == nil || c.Table == "runcrate_host" {
+			continue
+		}
+		if c.Family != "ip" && c.Family != "inet" {
+			continue
+		}
+		switch c.Hook {
+		case "forward":
+			if c.Policy != "accept" {
+				return true
+			}
+			if iptablesChain(c.Family, c.Table, c.Name) {
+				continue
+			}
+		case "postrouting":
+			if c.Family == "ip" && c.Table == "nat" && c.Name == "POSTROUTING" {
+				continue
+			}
+		default:
+			continue
+		}
+		if n.Run == nil {
+			continue
+		}
+		out, err := n.Run.Run(ctx, "nft", "-j", "list", "chain", c.Family, c.Table, c.Name)
+		if err == nil && chainHasForeignRule(out) {
+			return true
+		}
+	}
+	return false
+}
+
+func chainHasForeignRule(out []byte) bool {
+	for _, o := range parseNft(out) {
+		if o.Rule != nil && o.Rule.Comment != foreignTag {
+			return true
+		}
+	}
+	return false
+}
+
+// sysctlForwardEnabled reads persistent sysctl configuration under root
+// following systemd-sysctl(8) override precedence (/etc/sysctl.d > /run/sysctl.d
+// > /usr/lib/sysctl.d > /lib/sysctl.d, sorted by basename, plus /etc/sysctl.conf
+// if not already covered by a symlink such as /etc/sysctl.d/99-sysctl.conf)
+// and reports whether IPv4 forwarding is explicitly configured on.
+func sysctlForwardEnabled(root string) bool {
+	dirs := []string{
+		filepath.Join(root, "etc/sysctl.d"),
+		filepath.Join(root, "run/sysctl.d"),
+		filepath.Join(root, "usr/lib/sysctl.d"),
+		filepath.Join(root, "lib/sysctl.d"),
+	}
+	byName := map[string]string{}
+	for _, dir := range dirs {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
+				continue
+			}
+			if _, exists := byName[e.Name()]; !exists {
+				byName[e.Name()] = filepath.Join(dir, e.Name())
+			}
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	files := make([]string, 0, len(names)+1)
+	for _, name := range names {
+		files = append(files, byName[name])
+	}
+	sysctlConf := filepath.Join(root, "etc/sysctl.conf")
+	if confInfo, err := os.Stat(sysctlConf); err == nil {
+		alreadyCovered := false
+		for _, f := range files {
+			if fi, err := os.Stat(f); err == nil && os.SameFile(fi, confInfo) {
+				alreadyCovered = true
+				break
+			}
+		}
+		if !alreadyCovered {
+			files = append(files, sysctlConf)
+		}
+	}
+
+	var forward string
+	for _, path := range files {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(strings.NewReader(string(b)))
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			key := strings.TrimLeft(strings.TrimSpace(k), "-")
+			key = strings.ReplaceAll(key, "/", ".")
+			val := strings.TrimSpace(v)
+			switch key {
+			case "net.ipv4.ip_forward", "net.ipv4.conf.all.forwarding":
+				forward = val
+			}
+		}
+	}
+	return forward == "1"
 }
 
 // foreignTag marks the rules allowThroughForeignNft puts in other tables.
