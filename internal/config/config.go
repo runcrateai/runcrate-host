@@ -40,8 +40,9 @@ type Config struct {
 	// VMSubnet is carved into one /30 per VM (host .1, guest .2).
 	VMSubnet string `json:"vm_subnet"`
 	// ForwardWasOff records that IPv4 forwarding was off before install, so
-	// the agent drops forwarding that doesn't involve its VMs and uninstall
-	// turns it back off.
+	// the agent drops unrelated forwarding (and turns forwarding back off on
+	// uninstall) while no other container, VM, or firewall forwarding stack is
+	// active on the host.
 	ForwardWasOff bool `json:"forward_was_off"`
 	// ScrubGPUs boots a throwaway VM that overwrites GPU memory after every
 	// customer VM, so the next customer can't read the last one's data.
