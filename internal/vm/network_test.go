@@ -189,8 +189,21 @@ func TestForwardGuardAllowsDockerAndMultiHostWhileIsolatingVMs(t *testing.T) {
 	if err := n.Setup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(r.table), "\t\tdrop\n\t}\n\tchain postrouting") {
-		t.Fatalf("expected trailing forward drop on plain host:\n%s", string(r.table))
+	// CVE-2026-157840 (ConfusedTCP): forged external ICMPv4 destination-unreachable
+	// quoting 127.0.0.6 (inner src @th,160,32 or dst @th,192,32) must be dropped in
+	// chain input BEFORE ct state established,related so neither remote peers nor
+	// compromised rc-* guests can reach dual-stack host sockets.
+	setupRs := string(r.table)
+	inputIdx := strings.Index(setupRs, "\tchain input {")
+	srcDropIdx := strings.Index(setupRs, `iifname != "lo" icmp type destination-unreachable @th,160,32 0x7f000006 drop`)
+	dstDropIdx := strings.Index(setupRs, `iifname != "lo" icmp type destination-unreachable @th,192,32 0x7f000006 drop`)
+	estIdx := strings.Index(setupRs, `iifname "rc-*" ct state established,related ct direction reply accept`)
+	if inputIdx < 0 || srcDropIdx < 0 || dstDropIdx < 0 || estIdx < 0 ||
+		srcDropIdx <= inputIdx || dstDropIdx <= inputIdx || srcDropIdx >= estIdx || dstDropIdx >= estIdx {
+		t.Fatalf("ConfusedTCP drops must sit in chain input before established,related accept:\n%s", setupRs)
+	}
+	if !strings.Contains(setupRs, "\t\tdrop\n\t}\n\tchain postrouting") {
+		t.Fatalf("expected trailing forward drop on plain host:\n%s", setupRs)
 	}
 
 	// 2. Docker starts later (creates docker0 bridge -> IN=docker0 OUT=bond0):
