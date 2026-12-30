@@ -479,6 +479,8 @@ func TestRulesetIsolatesVMs(t *testing.T) {
 		`elements = { 203.0.113.0/26, 198.51.100.1/32 }`,
 		`fib saddr . iif oif missing drop`,
 		`ip saddr != 10.254.0.0/16 drop`,
+		`iifname != "lo" icmp type destination-unreachable @th,160,32 0x7f000006 drop`,
+		`iifname != "lo" icmp type destination-unreachable @th,192,32 0x7f000006 drop`,
 		`iifname "rc-*" ct state established,related ct direction reply accept`,
 		`iifname "rc-*" drop`, // VM to host
 		`oifname "rc-*" ct state established,related ct direction reply accept`,

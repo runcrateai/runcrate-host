@@ -84,7 +84,8 @@ var bogons = []string{
 
 // Ruleset is the nftables table for the given partner networks (the host's
 // own connected networks, its gateway and configured extras). It only ever
-// matches our rc-* interfaces, except for the optional forwarding guard.
+// matches our rc-* interfaces, except for the optional forwarding guard and
+// the CVE-2026-157840 (ConfusedTCP) forged-ICMP drop on non-loopback input.
 func (n *Network) Ruleset(partner []string) string {
 	return n.ruleset(partner, n.ForwardWasOff)
 }
@@ -111,6 +112,8 @@ func (n *Network) ruleset(partner []string, dropOther bool) string {
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
+		iifname != "lo" icmp type destination-unreachable @th,160,32 0x7f000006 drop
+		iifname != "lo" icmp type destination-unreachable @th,192,32 0x7f000006 drop
 		iifname "rc-*" tcp dport %[2]d ct original ip daddr %[1]s accept
 		iifname "rc-*" ct state established,related ct direction reply accept
 		iifname "rc-*" drop
